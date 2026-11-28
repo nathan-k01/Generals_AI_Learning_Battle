@@ -1,235 +1,278 @@
-# GENERAL HELPERS
-def get_enemy_stats(env, player_id):
-    enemy_land = []
-    enemy_army = []
-    for pid in env.get_active_players():
-        if pid == player_id:
-            continue
-        territory, army, _ = env.get_stats(pid)
-        enemy_land.append(territory)
-        enemy_army.append(army)
-    return max(enemy_land, default=0), max(enemy_army, default=0)
+"""
+helpers.py - features for Nathan's NEAT AI.
+
+Everything a DECISION is based on comes from env.get_observation(), i.e. the same fogged
+view Kal gets. (The old helpers read the true board for enemy positions and enemy army
+totals; that leak is gone. The AI only reads the true state for REWARDS, in AI.py.)
+
+All features are small, roughly 0..1 numbers. NEAT starts with every input wired to every
+output, so a compact, normalized input vector matters far more than it did for the old
+463-input network.
+
+  GLOBAL features  - describe the whole situation; fed to the overlord and to every specialist
+  ACTION features  - describe one candidate move; fed to the specialist (one score per move)
+"""
+
+import numpy as np
+
+NEUTRAL = -1
+UNKNOWN = -2
+T_MOUNTAIN, T_CASTLE, T_GENERAL = 1, 2, 3
+DIRECTIONS = ((0, -1), (1, 0), (0, 1), (-1, 0))
+
+GLOBAL_FEATURES = (
+    "turn", "land", "army", "castles", "explored",
+    "enemy_tiles_seen", "enemy_army_seen", "neutral_tiles_seen", "castles_seen",
+    "border_share", "biggest_stack", "stack_share",
+    "enemy_seen", "enemy_distance", "enemy_dx", "enemy_dy",
+    "players_alive", "army_vs_enemy",
+)
+
+ACTION_FEATURES = (
+    "sent", "source_army", "dest_mine", "dest_neutral", "dest_enemy",
+    "dest_castle", "dest_general", "dest_next_to_fog", "half",
+    "capture_margin", "can_capture", "toward_enemy", "toward_fog",
+    "dest_friend_nbrs", "dest_enemy_nbrs", "dest_neutral_nbrs",
+    "source_on_border", "source_vs_biggest", "dest_army",
+)
+
+N_GLOBAL = len(GLOBAL_FEATURES)
+N_ACTION = len(ACTION_FEATURES)
 
 
-def get_visible_enemy_tiles(obs):
-    count = 0
-    owner_id = obs["player_id"]
-    for row in obs["board"]:
-        for cell in row:
-            if not cell["visible"]:
-                continue
-            owner = cell["owner"]
-            if owner not in (-1, None, owner_id):
-                count += 1
-    return count
+# ============================================================
+# Observation -> numpy
+# ============================================================
+
+class Grid:
+    __slots__ = ("H", "W", "owner", "army", "terrain", "visible")
 
 
-def get_neutral_tiles(obs):
-    count = 0
-    for row in obs["board"]:
-        for cell in row:
-            if not cell["visible"]:
-                continue
-            if cell["owner"] is None:
-                count += 1
-    return count
+def parse_observation(obs):
+    board = obs["board"]
+    H, W = len(board), len(board[0])
+    flat = np.array(
+        [(c["owner"], c["army"], c["terrain_id"], c["visible"]) for row in board for c in row],
+        dtype=np.int64,
+    ).reshape(H, W, 4)
+    g = Grid()
+    g.H, g.W = H, W
+    g.owner = flat[:, :, 0]
+    g.visible = flat[:, :, 3] > 0
+    g.army = np.where(g.visible, flat[:, :, 1], 0)      # fogged cells report -2
+    g.terrain = flat[:, :, 2]
+    return g
 
 
-def get_visible_cities(obs):
-    count = 0
-    for row in obs["board"]:
-        for cell in row:
-            if cell["visible"] and cell["terrain"] == "castle":
-                count += 1
-    return count
+def neighbor_count(mask):
+    m = mask.astype(np.int16)
+    out = np.zeros_like(m)
+    out[1:] += m[:-1]
+    out[:-1] += m[1:]
+    out[:, 1:] += m[:, :-1]
+    out[:, :-1] += m[:, 1:]
+    return out
 
 
-# SNAPSHOTS
-def create_snapshot(env, player_id):
-
-    territory, army, castles = env.get_stats(player_id)
-    enemy_land = 0
-    enemy_army = 0
-    for pid in env.get_active_players():
-        if pid == player_id:
-            continue
-        t, a, _ = env.get_stats(pid)
-        enemy_land += t
-        enemy_army += a
-
-    return {"territory": territory, "army": army, "castles": castles, "enemy_land": enemy_land,
-            "enemy_army": enemy_army, "eliminations": len(env.eliminated_players),
-            "frontline_army": frontline_score(env, player_id)}
+def l1_distance(mask):
+    """Manhattan distance from every cell to the nearest True cell (terrain ignored). None if empty."""
+    if not mask.any():
+        return None
+    H, W = mask.shape
+    far = 4 * (H + W + 10)
+    ys = np.arange(H)[:, None]
+    xs = np.arange(W)[None, :]
+    last = np.maximum.accumulate(np.where(mask, ys, -far), axis=0)
+    nxt = np.minimum.accumulate(np.where(mask, ys, far)[::-1], axis=0)[::-1]
+    col = np.minimum(ys - last, nxt - ys)
+    left = np.minimum.accumulate(col - xs, axis=1) + xs
+    right = np.minimum.accumulate((col + xs)[:, ::-1], axis=1)[:, ::-1] - xs
+    return np.minimum(left, right).astype(np.float64)
 
 
-# CANDIDATE ACTION FEATURES
-def get_action_features(env, player_id, action):
+def _lg(x):
+    return np.log1p(np.maximum(x, 0)) / 8.0
 
-    if action.is_pass:
-        return [0] * 9
 
-    source = env.tile(action.source)
-    target = env.tile(action.destination)
+# ============================================================
+# Situation (computed once per turn)
+# ============================================================
 
-    if target.owner == player_id:
-        owner_type = 0
+class Situation:
+    pass
 
-    elif target.owner == -1:
-        owner_type = 1
 
+def analyze(obs, grid, pid):
+    H, W = grid.H, grid.W
+    owner, army, terrain, vis = grid.owner, grid.army, grid.terrain, grid.visible
+    cells = H * W
+
+    mine = owner == pid
+    enemy = vis & (owner >= 0) & ~mine
+    passable = terrain != T_MOUNTAIN
+    neutral_open = vis & (owner == NEUTRAL) & passable
+    unknown = terrain == UNKNOWN
+
+    stats = obs["stats"]
+    my_land = stats["territory"]
+    my_army = stats["total_army"]
+    my_castles = stats["castles"]
+
+    gy, gx = np.nonzero(mine & (terrain == T_GENERAL))
+    if gx.size:
+        gx0, gy0 = int(gx[0]), int(gy[0])
     else:
-        owner_type = 2
+        my_y, my_x = np.nonzero(mine)
+        if my_x.size:
+            gx0, gy0 = int(my_x.mean()), int(my_y.mean())
+        else:
+            gx0, gy0 = W // 2, H // 2
 
-    target_army = target.army
-    army_advantage = (source.army - target_army)
-    capture_possible = int(source.army > target_army + 1)
+    ey, ex = np.nonzero(enemy)
+    enemy_count = int(ex.size)
+    if enemy_count:
+        d = np.abs(ex - gx0) + np.abs(ey - gy0)
+        i = int(d.argmin())
+        enemy_dist = float(d[i])
+        edx, edy = float(ex[i] - gx0), float(ey[i] - gy0)
+    else:
+        enemy_dist, edx, edy = float(H + W), 0.0, 0.0
+    enemy_army = int(army[enemy].sum()) if enemy_count else 0
 
-    friendly_neighbors = 0
-    enemy_neighbors = 0
+    border = mine & (neighbor_count(passable & ~mine) > 0)
+    biggest = int(army[mine].max()) if my_land else 0
 
-    for n in env.neighbors(action.destination):
-        n_tile = env.tile(n)
-        if n_tile.owner == player_id:
-            friendly_neighbors += 1
+    s = Situation()
+    s.H, s.W = H, W
+    s.mine, s.enemy, s.unknown, s.border = mine, enemy, unknown, border
+    s.my_land, s.my_army, s.my_castles = my_land, my_army, my_castles
+    s.biggest = biggest
+    s.enemy_seen = enemy_count > 0
+    s.enemy_army_seen = enemy_army
+    s.neutral_seen = int(neutral_open.sum())
+    s.frontline_army = int(army[border].sum())
 
-        elif n_tile.owner not in (-1, player_id):
-            enemy_neighbors += 1
+    s.dist_enemy = l1_distance(enemy)
+    s.dist_unknown = l1_distance(unknown)
+    s.friend_nb = neighbor_count(mine)
+    s.enemy_nb = neighbor_count(enemy)
+    s.neutral_nb = neighbor_count(neutral_open)
+    s.fog_nb = neighbor_count(unknown) > 0
 
-    return [float(source.army), float(target_army), float(owner_type), float(int(target.terrain)),
-            float(capture_possible), float(army_advantage), float(friendly_neighbors), float(enemy_neighbors),
-            float(int(action.half))]
+    if s.enemy_seen:
+        ratio = float(np.tanh(np.log((my_army + 1.0) / (enemy_army + 1.0))))
+    else:
+        ratio = 0.0
 
+    seen_castles = int((vis & (terrain == T_CASTLE) & ~mine).sum())
 
-def build_candidate_action_block(env, player_id, actions, limit=50):
-    features = []
-    for action in actions:
-        features.extend(get_action_features(env, player_id, action))
-
-    while len(features) < limit * 9:
-        features.extend([0] * 9)
-
-    return features
-
-
-def get_candidate_actions(env, player_id, limit=50):
-
-    actions = env.get_legal_actions(player_id, include_pass=False)
-
-    def score(action):
-        source = env.tile(action.source)
-        target = env.tile(action.destination)
-        value = 0
-
-        # Bigger stacks are more meaningful
-        value += source.army
-
-        # Expand aggressively
-        if target.owner is None:
-            value += 100
-
-        # Capture city
-        if target.terrain == "castle":
-            value += 300
-
-        # Attack enemy
-        if target.owner not in (-1, None, player_id):
-            value += 200
-
-        # Winnable attack
-        if source.army > target.army + 1:
-            value += 100
-        value += (source.army - target.army)
-        return value
-
-    actions.sort(key=score, reverse=True)
-
-    return actions[:limit]
-
-
-def get_frontline_tiles(env, player_id):
-    count = 0
-    for y in range(env.height):
-        for x in range(env.width):
-            tile = env.tile((x, y))
-
-            if tile.owner != player_id:
-                continue
-
-            for n in env.neighbors((x, y)):
-                neighbor = env.tile(n)
-
-                if neighbor.owner not in (-1, player_id):
-                    count += 1
-                    break
-    return count
+    s.global_vec = np.array([
+        obs["turn"] / max(1, obs["max_turns"]),
+        4.0 * my_land / cells,
+        float(_lg(my_army)),
+        min(my_castles / 5.0, 1.0),
+        1.0 - float(unknown.sum()) / cells,
+        min(enemy_count / 40.0, 1.0),
+        float(_lg(enemy_army)),
+        min(4.0 * s.neutral_seen / cells, 1.0),
+        min(seen_castles / 5.0, 1.0),
+        float(border.sum()) / max(my_land, 1),
+        float(_lg(biggest)),
+        biggest / max(my_army, 1),
+        1.0 if s.enemy_seen else 0.0,
+        enemy_dist / (H + W),
+        edx / W,
+        edy / H,
+        len(obs["active_players"]) / 3.0,
+        ratio,
+    ], dtype=np.float64)
+    return s
 
 
-def get_largest_stack(env, player_id):
-    largest = 0
+# ============================================================
+# Candidate moves (vectorized; identical to the engine's get_legal_actions)
+# ============================================================
 
-    for row in env.board:
-        for tile in row:
-            if tile.owner == player_id:
-                largest = max(largest, tile.army)
-    return largest
+def candidate_moves(grid, pid):
+    """
+    Every move the engine would call legal for this player, as arrays
+    (source_y, source_x, dest_y, dest_x, half). None if there is no move.
+
+    Rule (same as the engine): an owned tile with more than 1 army may move one step
+    orthogonally onto any tile whose terrain is not a KNOWN mountain.
+    """
+    H, W = grid.H, grid.W
+    sy, sx = np.nonzero((grid.owner == pid) & (grid.army > 1))
+    if sy.size == 0:
+        return None
+
+    parts = []
+    for dx, dy in DIRECTIONS:
+        ny, nx = sy + dy, sx + dx
+        ok = (ny >= 0) & (ny < H) & (nx >= 0) & (nx < W)
+        ok[ok] &= grid.terrain[ny[ok], nx[ok]] != T_MOUNTAIN
+        parts.append((sy[ok], sx[ok], ny[ok], nx[ok]))
+
+    csy = np.concatenate([p[0] for p in parts])
+    if csy.size == 0:
+        return None
+    csx = np.concatenate([p[1] for p in parts])
+    cdy = np.concatenate([p[2] for p in parts])
+    cdx = np.concatenate([p[3] for p in parts])
+
+    n = csy.size
+    half = np.concatenate([np.zeros(n, bool), np.ones(n, bool)])
+    return (np.concatenate([csy, csy]), np.concatenate([csx, csx]),
+            np.concatenate([cdy, cdy]), np.concatenate([cdx, cdx]), half)
 
 
-def enemy_seen(obs):
-    return int(get_visible_enemy_tiles(obs) > 0)
+def action_features(grid, cand, sit, pid):
+    sy, sx, dy, dx, half = cand
+    owner, army, terrain = grid.owner, grid.army, grid.terrain
 
+    src_army = army[sy, sx]
+    sent = np.where(half, src_army // 2, src_army - 1)
 
-def frontline_score(env, player_id):
+    d_owner = owner[dy, dx]
+    d_terrain = terrain[dy, dx]
+    d_army = army[dy, dx]
 
-    score = 0
+    dest_mine = d_owner == pid
+    dest_neutral = d_owner == NEUTRAL
+    dest_enemy = (d_owner >= 0) & ~dest_mine
+    not_mine = ~dest_mine
+    can_capture = not_mine & (sent > d_army)
 
-    for y in range(env.height):
-        for x in range(env.width):
+    if sit.dist_enemy is not None:
+        toward_enemy = np.clip(sit.dist_enemy[sy, sx] - sit.dist_enemy[dy, dx], -1, 1)
+    else:
+        toward_enemy = np.zeros(sy.size)
+    if sit.dist_unknown is not None:
+        toward_fog = np.clip(sit.dist_unknown[sy, sx] - sit.dist_unknown[dy, dx], -1, 1)
+    else:
+        toward_fog = np.zeros(sy.size)
 
-            pos = (x, y)
-            tile = env.tile(pos)
+    margin = np.where(not_mine, np.tanh((sent - d_army) / 20.0), 0.0)
 
-            if tile.owner != player_id:
-                continue
-
-            touching_frontier = False
-
-            for n in env.neighbors(pos):
-
-                n_tile = env.tile(n)
-
-                if n_tile.owner != player_id:
-
-                    touching_frontier = True
-                    break
-
-            if touching_frontier:
-                score += tile.army
-
-    return score
-
-def nearest_enemy_info(env, player_id):
-    general = env.generals[player_id]
-
-    best_distance = 999
-    best_dx = 0
-    best_dy = 0
-
-    for y in range(env.height):
-        for x in range(env.width):
-
-            tile = env.tile((x, y))
-
-            if tile.owner in (-1, player_id):
-                continue
-
-            dx = x - general[0]
-            dy = y - general[1]
-
-            dist = abs(dx) + abs(dy)
-
-            if dist < best_distance:
-                best_distance = dist
-                best_dx = dx
-                best_dy = dy
-
-    return best_dx, best_dy, best_distance
+    cols = [
+        _lg(sent),
+        _lg(src_army),
+        dest_mine,
+        dest_neutral,
+        dest_enemy,
+        d_terrain == T_CASTLE,
+        (d_terrain == T_GENERAL) & not_mine,
+        sit.fog_nb[dy, dx],
+        half,
+        margin,
+        can_capture,
+        toward_enemy,
+        toward_fog,
+        sit.friend_nb[dy, dx] / 4.0,
+        sit.enemy_nb[dy, dx] / 4.0,
+        sit.neutral_nb[dy, dx] / 4.0,
+        sit.border[sy, sx],
+        src_army / max(sit.biggest, 1),
+        _lg(d_army),
+    ]
+    return np.column_stack(cols).astype(np.float64)

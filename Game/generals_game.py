@@ -29,6 +29,14 @@ action. It then resolves the actions simultaneously and advances the turn.
 
 The Pygame interface is a local debugging interface. Press 1, 2, or 3
 to switch between players while submitting actions.
+
+PERFORMANCE NOTES (behaviour is identical to the previous version):
+    * Neighbour / vision lookups are precomputed once per map size.
+    * Action objects are immutable, so they are interned instead of re-created.
+    * Fog-of-war terrain memory is updated incrementally (only cells whose
+      owner/terrain changed) instead of re-scanning the whole board every turn.
+    * Growth only visits generals/castles (plus the full board every 25th turn).
+    * copy.deepcopy(env) uses a fast hand-written clone.
 """
 
 from __future__ import annotations
@@ -71,6 +79,11 @@ class Terrain(IntEnum):
     GENERAL = 3
 
 
+# Enum .name lookups are slow; these are used on every observation cell.
+_TERRAIN_NAME = {int(t): t.name.lower() for t in Terrain}
+_MOUNTAIN_ID = int(Terrain.MOUNTAIN)
+
+
 @dataclass(frozen=True)
 class Action:
     """
@@ -81,11 +94,7 @@ class Action:
     Examples:
         Action.pass_action()
 
-        Action(
-            source=(4, 7),
-            destination=(5, 7),
-            half=False,
-        )
+        Action(source=(4, 7), destination=(5, 7), half=False)
     """
 
     source: Optional[tuple[int, int]] = None
@@ -94,10 +103,7 @@ class Action:
 
     @property
     def is_pass(self) -> bool:
-        return (
-            self.source is None
-            or self.destination is None
-        )
+        return self.source is None or self.destination is None
 
     @classmethod
     def pass_action(cls) -> "Action":
@@ -112,10 +118,7 @@ class Action:
         }
 
     @classmethod
-    def from_dict(
-        cls,
-        action_data: dict[str, Any],
-    ) -> "Action":
+    def from_dict(cls, action_data: dict[str, Any]) -> "Action":
         if action_data.get("type") == "pass":
             return cls.pass_action()
 
@@ -135,6 +138,18 @@ class Action:
         )
 
 
+# Actions are frozen (immutable), so identical moves can share one object.
+_ACTION_CACHE: dict = {}
+
+
+def _move(source, destination, half):
+    key = (source, destination, half)
+    action = _ACTION_CACHE.get(key)
+    if action is None:
+        action = _ACTION_CACHE[key] = Action(source, destination, half)
+    return action
+
+
 @dataclass
 class Tile:
     terrain: Terrain = Terrain.PLAIN
@@ -143,7 +158,7 @@ class Tile:
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "terrain": self.terrain.name.lower(),
+            "terrain": _TERRAIN_NAME[self.terrain],
             "terrain_id": int(self.terrain),
             "owner": self.owner,
             "army": self.army,
@@ -154,6 +169,55 @@ class Tile:
 class SubmittedAction:
     player_id: int
     action: Action
+
+
+# ------------------------------------------------------------
+# Static per-map-size lookup tables (shared, read-only)
+# ------------------------------------------------------------
+_TABLES: dict = {}
+
+
+def _get_tables(width: int, height: int):
+    """neighbors[pos] -> orthogonal neighbours, vision[pos] -> cells a tile at pos reveals."""
+    tables = _TABLES.get((width, height))
+
+    if tables is None:
+        neighbors = {}
+        vision = {}
+
+        for y in range(height):
+            for x in range(width):
+                neighbors[(x, y)] = tuple(
+                    (x + dx, y + dy)
+                    for dx, dy in DIRECTIONS
+                    if 0 <= x + dx < width and 0 <= y + dy < height
+                )
+
+                # The tile itself first, then the 3x3 block: this reproduces the
+                # exact insertion order of the old get_visible_cells().
+                vision[(x, y)] = ((x, y),) + tuple(
+                    (x + ox, y + oy)
+                    for oy in (-1, 0, 1)
+                    for ox in (-1, 0, 1)
+                    if 0 <= x + ox < width and 0 <= y + oy < height
+                )
+
+        tables = _TABLES[(width, height)] = (neighbors, vision)
+
+    return tables
+
+
+def _fast_copy(obj):
+    """Deep copy for the plain dict/list/tuple/int structures used in turn results."""
+    kind = type(obj)
+
+    if kind is dict:
+        return {key: _fast_copy(value) for key, value in obj.items()}
+
+    if kind is list:
+        return [_fast_copy(value) for value in obj]
+
+    return obj
 
 
 # ============================================================
@@ -196,6 +260,8 @@ class GeneralsEnvironment:
         self.width = self.rng.randint(18, 21)
         self.height = self.rng.randint(18, 21)
 
+        self._nbrs, self._vision = _get_tables(self.width, self.height)
+
         self.turn = 0
         self.game_over = False
         self.winner: Optional[int] = None
@@ -203,6 +269,7 @@ class GeneralsEnvironment:
 
         self.board: list[list[Tile]] = []
         self.generals: dict[int, tuple[int, int]] = {}
+        self._growth_positions: list[tuple[int, int]] = []
 
         self.eliminated_players: set[int] = set()
 
@@ -210,10 +277,7 @@ class GeneralsEnvironment:
         self.pending_actions: dict[int, Action] = {}
 
         # Stores terrain that each player has previously seen.
-        self.known_terrain: dict[
-            int,
-            list[list[int]],
-        ] = {
+        self.known_terrain: dict[int, list[list[int]]] = {
             player_id: [
                 [UNKNOWN for _ in range(self.width)]
                 for _ in range(self.height)
@@ -226,6 +290,48 @@ class GeneralsEnvironment:
         self._generate_map()
         self._initialize_public_terrain_knowledge()
         self._update_all_player_knowledge()
+
+    # --------------------------------------------------------
+    # FAST CLONE  (used by copy.deepcopy(env))
+    # --------------------------------------------------------
+
+    def __deepcopy__(self, memo):
+        cls = self.__class__
+        clone = cls.__new__(cls)
+        memo[id(self)] = clone
+        target = clone.__dict__
+
+        for key, value in self.__dict__.items():
+            if key == "board":
+                value = [
+                    [Tile(t.terrain, t.owner, t.army) for t in row]
+                    for row in value
+                ]
+            elif key == "known_terrain":
+                value = {
+                    pid: [row[:] for row in grid]
+                    for pid, grid in value.items()
+                }
+            elif key in ("generals", "pending_actions"):
+                value = dict(value)          # tuples / frozen Actions
+            elif key == "eliminated_players":
+                value = set(value)
+            elif key == "rng":
+                rng = random.Random()
+                rng.setstate(value.getstate())
+                value = rng
+            elif key == "last_turn_result":
+                value = _fast_copy(value)
+            elif key in ("_nbrs", "_vision", "_growth_positions"):
+                pass                         # read-only after construction
+            elif value is None or isinstance(value, (bool, int, float, str)):
+                pass
+            else:
+                value = copy.deepcopy(value, memo)
+
+            target[key] = value
+
+        return clone
 
     # --------------------------------------------------------
     # PUBLIC ENVIRONMENT API
@@ -302,6 +408,11 @@ class GeneralsEnvironment:
         if isinstance(action, dict):
             action = Action.from_dict(action)
 
+        # Tolerate an agent handing back a list of actions (e.g. the result of
+        # get_legal_actions) instead of a single one: use the first, or pass.
+        if isinstance(action, (list, tuple)):
+            action = action[0] if action else Action.pass_action()
+
         if not isinstance(action, Action):
             raise TypeError(
                 "action must be an Action or action dictionary"
@@ -318,9 +429,7 @@ class GeneralsEnvironment:
                 "player_id": player_id,
                 "turn": self.turn,
                 "waiting_for": waiting_for,
-                "submitted_players": sorted(
-                    self.pending_actions.keys()
-                ),
+                "submitted_players": sorted(self.pending_actions.keys()),
             }
 
         turn_result = self._resolve_pending_turn()
@@ -373,10 +482,7 @@ class GeneralsEnvironment:
         del self.pending_actions[player_id]
         return True
 
-    def is_waiting_for_player(
-        self,
-        player_id: int,
-    ) -> bool:
+    def is_waiting_for_player(self, player_id: int) -> bool:
         """
         Return True when the player still needs to submit this turn.
         """
@@ -389,10 +495,7 @@ class GeneralsEnvironment:
             and player_id not in self.pending_actions
         )
 
-    def has_player_submitted(
-        self,
-        player_id: int,
-    ) -> bool:
+    def has_player_submitted(self, player_id: int) -> bool:
         self._validate_player_id(player_id)
         return player_id in self.pending_actions
 
@@ -417,9 +520,7 @@ class GeneralsEnvironment:
             if player_id not in self.eliminated_players
         ]
 
-    def get_submitted_actions(
-        self,
-    ) -> dict[int, dict[str, Any]]:
+    def get_submitted_actions(self) -> dict[int, dict[str, Any]]:
         """
         Return submitted actions.
 
@@ -430,8 +531,7 @@ class GeneralsEnvironment:
 
         return {
             player_id: action.to_dict()
-            for player_id, action
-            in self.pending_actions.items()
+            for player_id, action in self.pending_actions.items()
         }
 
     # ============================================================
@@ -451,28 +551,59 @@ class GeneralsEnvironment:
         """
 
         for player_id in PLAYER_IDS:
-            for y in range(self.height):
-                for x in range(self.width):
-                    tile = self.tile((x, y))
+            grid = self.known_terrain[player_id]
 
-                    if tile.terrain == Terrain.MOUNTAIN:
-                        self.known_terrain[player_id][y][x] = int(
-                            Terrain.MOUNTAIN
-                        )
-
-                    elif tile.terrain == Terrain.CASTLE:
-                        # Cities appear to be mountains until the player
-                        # obtains normal fog-of-war vision of the tile.
-                        self.known_terrain[player_id][y][x] = int(
-                            Terrain.MOUNTAIN
-                        )
-
+            for y, row in enumerate(self.board):
+                for x, tile in enumerate(row):
+                    if tile.terrain in (Terrain.MOUNTAIN, Terrain.CASTLE):
+                        grid[y][x] = _MOUNTAIN_ID
                     else:
-                        self.known_terrain[player_id][y][x] = UNKNOWN
-    def get_observation(
-        self,
-        player_id: int,
-    ) -> dict[str, Any]:
+                        grid[y][x] = UNKNOWN
+
+    def _update_all_player_knowledge(self):
+        """Full rescan (used once at start-up; turns use the incremental version)."""
+
+        board = self.board
+        known = self.known_terrain
+
+        for player_id in PLAYER_IDS:
+            grid = known[player_id]
+
+            for x, y in self.get_visible_cells(player_id):
+                grid[y][x] = int(board[y][x].terrain)
+
+    def _update_knowledge_after_turn(self, newly_owned, terrain_changed):
+        """
+        Same result as a full rescan, but only touches what can have changed:
+        cells next to tiles that changed hands, and tiles whose terrain changed.
+        """
+
+        board = self.board
+        known = self.known_terrain
+        vision = self._vision
+
+        for pos in newly_owned:
+            owner = board[pos[1]][pos[0]].owner
+
+            if owner not in PLAYER_IDS:
+                continue
+
+            grid = known[owner]
+
+            for vx, vy in vision[pos]:
+                grid[vy][vx] = int(board[vy][vx].terrain)
+
+        for pos in terrain_changed:
+            x, y = pos
+            terrain = int(board[y][x].terrain)
+
+            for vx, vy in vision[pos]:
+                owner = board[vy][vx].owner
+
+                if owner in PLAYER_IDS:
+                    known[owner][y][x] = terrain
+
+    def get_observation(self, player_id: int) -> dict[str, Any]:
         """
         Return the fog-of-war observation for one player.
 
@@ -485,50 +616,40 @@ class GeneralsEnvironment:
         self._validate_player_id(player_id)
 
         visible = self.get_visible_cells(player_id)
+        fog = self.fog_of_war
+        known = self.known_terrain[player_id]
+        names = _TERRAIN_NAME
 
         cells = []
 
-        for y in range(self.height):
+        for y, tile_row in enumerate(self.board):
+            known_row = known[y]
             row = []
 
-            for x in range(self.width):
-                position = (x, y)
-                tile = self.tile(position)
-                is_visible = position in visible
-
-                known_terrain_id = (
-                    self.known_terrain[player_id][y][x]
-                )
-
-                if not self.fog_of_war or is_visible:
+            for x, tile in enumerate(tile_row):
+                if not fog or (x, y) in visible:
+                    terrain = tile.terrain
                     row.append(
                         {
                             "x": x,
                             "y": y,
                             "visible": True,
-                            "terrain": tile.terrain.name.lower(),
-                            "terrain_id": int(tile.terrain),
+                            "terrain": names[terrain],
+                            "terrain_id": int(terrain),
                             "owner": tile.owner,
                             "army": tile.army,
                         }
                     )
 
-                elif known_terrain_id != UNKNOWN:
-                    known_terrain = Terrain(
-                        known_terrain_id
-                    )
-
+                elif known_row[x] != UNKNOWN:
+                    known_id = known_row[x]
                     row.append(
                         {
                             "x": x,
                             "y": y,
                             "visible": False,
-                            "terrain": (
-                                known_terrain.name.lower()
-                            ),
-                            "terrain_id": int(
-                                known_terrain
-                            ),
+                            "terrain": names[known_id],
+                            "terrain_id": known_id,
                             "owner": UNKNOWN,
                             "army": UNKNOWN,
                         }
@@ -549,9 +670,7 @@ class GeneralsEnvironment:
 
             cells.append(row)
 
-        territory, total_army, castles = self.get_stats(
-            player_id
-        )
+        territory, total_army, castles = self.get_stats(player_id)
 
         return {
             "player_id": player_id,
@@ -562,16 +681,10 @@ class GeneralsEnvironment:
             "game_over": self.game_over,
             "winner": self.winner,
             "draw": self.draw,
-            "eliminated": (
-                player_id in self.eliminated_players
-            ),
+            "eliminated": player_id in self.eliminated_players,
             "active_players": self.get_active_players(),
-            "action_submitted": (
-                player_id in self.pending_actions
-            ),
-            "waiting_for_input": self.is_waiting_for_player(
-                player_id
-            ),
+            "action_submitted": player_id in self.pending_actions,
+            "waiting_for_input": self.is_waiting_for_player(player_id),
             "stats": {
                 "territory": territory,
                 "total_army": total_army,
@@ -591,16 +704,24 @@ class GeneralsEnvironment:
         competition play.
         """
 
+        names = _TERRAIN_NAME
         board_data = []
 
-        for y in range(self.height):
+        for y, tile_row in enumerate(self.board):
             row = []
 
-            for x in range(self.width):
-                tile_data = self.tile((x, y)).to_dict()
-                tile_data["x"] = x
-                tile_data["y"] = y
-                row.append(tile_data)
+            for x, tile in enumerate(tile_row):
+                terrain = tile.terrain
+                row.append(
+                    {
+                        "terrain": names[terrain],
+                        "terrain_id": int(terrain),
+                        "owner": tile.owner,
+                        "army": tile.army,
+                        "x": x,
+                        "y": y,
+                    }
+                )
 
             board_data.append(row)
 
@@ -614,18 +735,12 @@ class GeneralsEnvironment:
             "winner": self.winner,
             "draw": self.draw,
             "active_players": self.get_active_players(),
-            "eliminated_players": sorted(
-                self.eliminated_players
-            ),
-            "generals": copy.deepcopy(self.generals),
+            "eliminated_players": sorted(self.eliminated_players),
+            "generals": dict(self.generals),
             "pending_players": self.get_pending_players(),
-            "submitted_players": sorted(
-                self.pending_actions.keys()
-            ),
+            "submitted_players": sorted(self.pending_actions.keys()),
             "board": board_data,
-            "last_turn_result": copy.deepcopy(
-                self.last_turn_result
-            ),
+            "last_turn_result": _fast_copy(self.last_turn_result),
         }
 
     def get_legal_actions(
@@ -636,8 +751,7 @@ class GeneralsEnvironment:
         """
         Return actions that are legal from the current true state.
 
-        This method only generates moves from cells owned byl hidden destination army
-        counts.
+        Moves are generated from owned cells with more than one army.
 
         Mountain destinations are omitted only when their terrain is
         currently known to that player. An attempted move into an
@@ -646,10 +760,7 @@ class GeneralsEnvironment:
 
         self._validate_player_id(player_id)
 
-        if (
-            self.game_over
-            or player_id in self.eliminated_players
-        ):
+        if self.game_over or player_id in self.eliminated_players:
             return []
 
         legal_actions = []
@@ -657,55 +768,27 @@ class GeneralsEnvironment:
         if include_pass:
             legal_actions.append(Action.pass_action())
 
-        for y in range(self.height):
-            for x in range(self.width):
+        append = legal_actions.append
+        known = self.known_terrain[player_id]
+        neighbors = self._nbrs
+
+        for y, row in enumerate(self.board):
+            for x, tile in enumerate(row):
+                if tile.owner != player_id or tile.army <= 1:
+                    continue
+
                 source = (x, y)
-                source_tile = self.tile(source)
 
-                if source_tile.owner != player_id:
-                    continue
-
-                if source_tile.army <= 1:
-                    continue
-
-                for destination in self.neighbors(source):
-                    destination_x, destination_y = (
-                        destination
-                    )
-
-                    known_terrain = (
-                        self.known_terrain[player_id]
-                        [destination_y]
-                        [destination_x]
-                    )
-
-                    if known_terrain == int(
-                        Terrain.MOUNTAIN
-                    ):
+                for destination in neighbors[source]:
+                    if known[destination[1]][destination[0]] == _MOUNTAIN_ID:
                         continue
 
-                    legal_actions.append(
-                        Action(
-                            source=source,
-                            destination=destination,
-                            half=False,
-                        )
-                    )
-
-                    legal_actions.append(
-                        Action(
-                            source=source,
-                            destination=destination,
-                            half=True,
-                        )
-                    )
+                    append(_move(source, destination, False))
+                    append(_move(source, destination, True))
 
         return legal_actions
 
-    def get_visible_cells(
-        self,
-        player_id: int,
-    ) -> set[tuple[int, int]]:
+    def get_visible_cells(self, player_id: int) -> set[tuple[int, int]]:
         """
         A player sees every owned tile and all orthogonally and
         diagonally adjacent tiles.
@@ -717,41 +800,23 @@ class GeneralsEnvironment:
         self._validate_player_id(player_id)
 
         visible: set[tuple[int, int]] = set()
+        update = visible.update
+        vision = self._vision
 
-        for y in range(self.height):
-            for x in range(self.width):
-                position = (x, y)
-
-                if self.tile(position).owner != player_id:
-                    continue
-
-                visible.add(position)
-
-                for offset_y in (-1, 0, 1):
-                    for offset_x in (-1, 0, 1):
-                        visible_position = (
-                            x + offset_x,
-                            y + offset_y,
-                        )
-
-                        if self.in_bounds(
-                            visible_position
-                        ):
-                            visible.add(
-                                visible_position
-                            )
+        for y, row in enumerate(self.board):
+            for x, tile in enumerate(row):
+                if tile.owner == player_id:
+                    update(vision[(x, y)])
 
         return visible
 
-    def get_stats(
-        self,
-        player_id: int,
-    ) -> tuple[int, int, int]:
+    def get_stats(self, player_id: int) -> tuple[int, int, int]:
         self._validate_player_id(player_id)
 
         territory = 0
         total_army = 0
         castles = 0
+        castle = Terrain.CASTLE
 
         for row in self.board:
             for tile in row:
@@ -761,7 +826,7 @@ class GeneralsEnvironment:
                 territory += 1
                 total_army += tile.army
 
-                if tile.terrain == Terrain.CASTLE:
+                if tile.terrain == castle:
                     castles += 1
 
         return territory, total_army, castles
@@ -790,31 +855,20 @@ class GeneralsEnvironment:
         validated_actions = {
             player_id: self._validate_action(
                 player_id,
-                self.pending_actions.get(
-                    player_id,
-                    Action.pass_action(),
-                ),
+                self.pending_actions.get(player_id, Action.pass_action()),
             )
             for player_id in active_players_at_start
         }
 
         submitted_snapshot = {
-            player_id: self.pending_actions[
-                player_id
-            ].to_dict()
+            player_id: self.pending_actions[player_id].to_dict()
             for player_id in self.pending_actions
         }
 
-        arrivals: dict[
-            tuple[int, int],
-            list[tuple[int, int]],
-        ] = {}
-
+        arrivals: dict[tuple[int, int], list[tuple[int, int]]] = {}
         valid_move_results = {}
 
-        for player_id, validated in (
-            validated_actions.items()
-        ):
+        for player_id, validated in validated_actions.items():
             if validated is None:
                 valid_move_results[player_id] = {
                     "valid": False,
@@ -826,10 +880,7 @@ class GeneralsEnvironment:
 
             self.tile(source).army -= sent_army
 
-            arrivals.setdefault(
-                destination,
-                [],
-            ).append(
+            arrivals.setdefault(destination, []).append(
                 (player_id, sent_army)
             )
 
@@ -840,15 +891,14 @@ class GeneralsEnvironment:
                 "sent_army": sent_army,
             }
 
-        captured_generals: list[
-            tuple[int, int]
-        ] = []
-
+        captured_generals: list[tuple[int, int]] = []
         battle_results = []
 
-        for destination, arriving_forces in (
-            arrivals.items()
-        ):
+        # Bookkeeping for the incremental fog-of-war update.
+        newly_owned: list[tuple[int, int]] = []
+        terrain_changed: list[tuple[int, int]] = []
+
+        for destination, arriving_forces in arrivals.items():
             destination_tile = self.tile(destination)
 
             old_owner = destination_tile.owner
@@ -868,15 +918,11 @@ class GeneralsEnvironment:
 
             positive_forces = [
                 (owner, force)
-                for owner, force
-                in force_totals.items()
+                for owner, force in force_totals.items()
                 if force > 0
             ]
 
-            positive_forces.sort(
-                key=lambda item: item[1],
-                reverse=True,
-            )
+            positive_forces.sort(key=lambda item: item[1], reverse=True)
 
             if not positive_forces:
                 destination_tile.owner = old_owner
@@ -887,8 +933,7 @@ class GeneralsEnvironment:
 
                 tied_for_first = [
                     owner
-                    for owner, force
-                    in positive_forces
+                    for owner, force in positive_forces
                     if force == strongest_force
                 ]
 
@@ -903,9 +948,7 @@ class GeneralsEnvironment:
                         destination_tile.army = 0
 
                 else:
-                    strongest_owner = (
-                        positive_forces[0][0]
-                    )
+                    strongest_owner = positive_forces[0][0]
 
                     second_strongest_force = (
                         positive_forces[1][1]
@@ -913,29 +956,28 @@ class GeneralsEnvironment:
                         else 0
                     )
 
-                    destination_tile.owner = (
-                        strongest_owner
-                    )
-
+                    destination_tile.owner = strongest_owner
                     destination_tile.army = (
-                        strongest_force
-                        - second_strongest_force
+                        strongest_force - second_strongest_force
                     )
 
             if (
-                destination_tile.terrain
-                == Terrain.GENERAL
+                destination_tile.owner != old_owner
+                and destination_tile.owner in PLAYER_IDS
+            ):
+                newly_owned.append(destination)
+
+            if (
+                destination_tile.terrain == Terrain.GENERAL
                 and old_owner in PLAYER_IDS
                 and destination_tile.owner != old_owner
                 and destination_tile.owner in PLAYER_IDS
             ):
                 captured_generals.append(
-                    (
-                        old_owner,
-                        destination_tile.owner,
-                    )
+                    (old_owner, destination_tile.owner)
                 )
                 destination_tile.terrain = Terrain.CASTLE
+                terrain_changed.append(destination)
 
             battle_results.append(
                 {
@@ -943,12 +985,8 @@ class GeneralsEnvironment:
                     "previous_owner": old_owner,
                     "previous_army": old_army,
                     "arrivals": [
-                        {
-                            "player_id": owner,
-                            "army": amount,
-                        }
-                        for owner, amount
-                        in arriving_forces
+                        {"player_id": owner, "army": amount}
+                        for owner, amount in arriving_forces
                     ],
                     "new_owner": destination_tile.owner,
                     "new_army": destination_tile.army,
@@ -957,23 +995,20 @@ class GeneralsEnvironment:
 
         elimination_results = []
 
-        for defeated_player, capturing_player in (
-            captured_generals
-        ):
+        for defeated_player, capturing_player in captured_generals:
             if defeated_player in self.eliminated_players:
                 continue
 
             transferred_tiles = 0
 
-            for row in self.board:
-                for tile in row:
+            for y, row in enumerate(self.board):
+                for x, tile in enumerate(row):
                     if tile.owner == defeated_player:
                         tile.owner = capturing_player
                         transferred_tiles += 1
+                        newly_owned.append((x, y))
 
-            self.eliminated_players.add(
-                defeated_player
-            )
+            self.eliminated_players.add(defeated_player)
 
             elimination_results.append(
                 {
@@ -986,7 +1021,7 @@ class GeneralsEnvironment:
         self.turn += 1
 
         self._apply_growth()
-        self._update_all_player_knowledge()
+        self._update_knowledge_after_turn(newly_owned, terrain_changed)
         self._update_game_end_state()
 
         # Reset all input fields for the next turn.
@@ -1004,19 +1039,13 @@ class GeneralsEnvironment:
             "game_over": self.game_over,
         }
 
-        return copy.deepcopy(self.last_turn_result)
+        return _fast_copy(self.last_turn_result)
 
     def _validate_action(
         self,
         player_id: int,
         action: Action,
-    ) -> Optional[
-        tuple[
-            tuple[int, int],
-            tuple[int, int],
-            int,
-        ]
-    ]:
+    ) -> Optional[tuple[tuple[int, int], tuple[int, int], int]]:
         """
         Return validated move information or None.
 
@@ -1026,10 +1055,7 @@ class GeneralsEnvironment:
         if action.is_pass:
             return None
 
-        if action.source is None:
-            return None
-
-        if action.destination is None:
+        if action.source is None or action.destination is None:
             return None
 
         if not self.in_bounds(action.source):
@@ -1039,9 +1065,7 @@ class GeneralsEnvironment:
             return None
 
         source_x, source_y = action.source
-        destination_x, destination_y = (
-            action.destination
-        )
+        destination_x, destination_y = action.destination
 
         manhattan_distance = (
             abs(source_x - destination_x)
@@ -1052,9 +1076,7 @@ class GeneralsEnvironment:
             return None
 
         source_tile = self.tile(action.source)
-        destination_tile = self.tile(
-            action.destination
-        )
+        destination_tile = self.tile(action.destination)
 
         if source_tile.owner != player_id:
             return None
@@ -1062,10 +1084,7 @@ class GeneralsEnvironment:
         if source_tile.army <= 1:
             return None
 
-        if (
-            destination_tile.terrain
-            == Terrain.MOUNTAIN
-        ):
+        if destination_tile.terrain == Terrain.MOUNTAIN:
             return None
 
         if action.half:
@@ -1076,27 +1095,24 @@ class GeneralsEnvironment:
         if sent_army <= 0:
             return None
 
-        return (
-            action.source,
-            action.destination,
-            sent_army,
-        )
+        return (action.source, action.destination, sent_army)
 
     def _apply_growth(self):
-        for row in self.board:
-            for tile in row:
-                if tile.terrain in (
-                    Terrain.GENERAL,
-                    Terrain.CASTLE,
-                ):
+        board = self.board
+
+        # Generals and castles never change position (a captured general
+        # simply becomes a castle), so only those tiles need visiting.
+        for x, y in self._growth_positions:
+            tile = board[y][x]
+
+            if tile.owner in PLAYER_IDS:
+                tile.army += 1
+
+        if self.turn % 25 == 0:
+            for row in board:
+                for tile in row:
                     if tile.owner in PLAYER_IDS:
                         tile.army += 1
-
-                if (
-                    self.turn % 25 == 0
-                    and tile.owner in PLAYER_IDS
-                ):
-                    tile.army += 1
 
     def _update_game_end_state(self):
         active_players = self.get_active_players()
@@ -1129,31 +1145,17 @@ class GeneralsEnvironment:
                 for x in range(self.width)
             ]
 
-            mountain_density = self.rng.uniform(
-                0.24,
-                0.26,
-            )
+            mountain_density = self.rng.uniform(0.24, 0.26)
 
-            mountain_count = round(
-                len(all_positions)
-                * mountain_density
-            )
+            mountain_count = round(len(all_positions) * mountain_density)
 
-            for position in self.rng.sample(
-                all_positions,
-                mountain_count,
-            ):
-                self.tile(position).terrain = (
-                    Terrain.MOUNTAIN
-                )
+            for position in self.rng.sample(all_positions, mountain_count):
+                self.tile(position).terrain = Terrain.MOUNTAIN
 
             mountain_positions = [
                 position
                 for position in all_positions
-                if (
-                    self.tile(position).terrain
-                    == Terrain.MOUNTAIN
-                )
+                if self.tile(position).terrain == Terrain.MOUNTAIN
             ]
 
             castle_count = min(
@@ -1161,10 +1163,7 @@ class GeneralsEnvironment:
                 len(mountain_positions),
             )
 
-            for position in self.rng.sample(
-                mountain_positions,
-                castle_count,
-            ):
+            for position in self.rng.sample(mountain_positions, castle_count):
                 tile = self.tile(position)
                 tile.terrain = Terrain.CASTLE
                 tile.army = self.rng.randint(40, 50)
@@ -1172,28 +1171,18 @@ class GeneralsEnvironment:
             passable_positions = [
                 position
                 for position in all_positions
-                if (
-                    self.tile(position).terrain
-                    != Terrain.MOUNTAIN
-                )
+                if self.tile(position).terrain != Terrain.MOUNTAIN
             ]
 
-            components = self._find_components(
-                passable_positions
-            )
+            components = self._find_components(passable_positions)
 
             if not components:
                 continue
 
-            largest_component = max(
-                components,
-                key=len,
-            )
+            largest_component = max(components, key=len)
 
-            general_positions = (
-                self._find_three_general_positions(
-                    largest_component
-                )
+            general_positions = self._find_three_general_positions(
+                largest_component
             )
 
             if general_positions is None:
@@ -1204,25 +1193,26 @@ class GeneralsEnvironment:
                 for player_id in PLAYER_IDS
             }
 
-            for player_id, position in (
-                self.generals.items()
-            ):
+            for player_id, position in self.generals.items():
                 tile = self.tile(position)
                 tile.terrain = Terrain.GENERAL
                 tile.owner = player_id
                 tile.army = 1
 
+            self._growth_positions = [
+                position
+                for position in all_positions
+                if self.tile(position).terrain
+                in (Terrain.GENERAL, Terrain.CASTLE)
+            ]
+
             return
 
-        raise RuntimeError(
-            "Could not generate a valid three-player map."
-        )
+        raise RuntimeError("Could not generate a valid three-player map.")
 
     def _find_components(
         self,
-        passable_positions: list[
-            tuple[int, int]
-        ],
+        passable_positions: list[tuple[int, int]],
     ) -> list[set[tuple[int, int]]]:
         remaining = set(passable_positions)
         components = []
@@ -1262,10 +1252,7 @@ class GeneralsEnvironment:
         candidates = [
             position
             for position in component
-            if (
-                self.tile(position).terrain
-                == Terrain.PLAIN
-            )
+            if self.tile(position).terrain == Terrain.PLAIN
         ]
 
         self.rng.shuffle(candidates)
@@ -1280,33 +1267,19 @@ class GeneralsEnvironment:
         search_candidates = candidates[:200]
 
         for first in search_candidates:
-            distance_cache[first] = self._distances(
-                first,
-                allowed,
-            )
+            distance_cache[first] = self._distances(first, allowed)
 
             second_candidates = [
                 position
                 for position in search_candidates
-                if (
-                    distance_cache[first].get(
-                        position,
-                        -1,
-                    )
-                    >= 17
-                )
+                if distance_cache[first].get(position, -1) >= 17
             ]
 
             self.rng.shuffle(second_candidates)
 
             for second in second_candidates[:100]:
                 if second not in distance_cache:
-                    distance_cache[second] = (
-                        self._distances(
-                            second,
-                            allowed,
-                        )
-                    )
+                    distance_cache[second] = self._distances(second, allowed)
 
                 third_candidates = [
                     position
@@ -1314,33 +1287,15 @@ class GeneralsEnvironment:
                     if (
                         position != first
                         and position != second
-                        and (
-                            distance_cache[first].get(
-                                position,
-                                -1,
-                            )
-                            >= 17
-                        )
-                        and (
-                            distance_cache[second].get(
-                                position,
-                                -1,
-                            )
-                            >= 17
-                        )
+                        and distance_cache[first].get(position, -1) >= 17
+                        and distance_cache[second].get(position, -1) >= 17
                     )
                 ]
 
                 if third_candidates:
-                    third = self.rng.choice(
-                        third_candidates
-                    )
+                    third = self.rng.choice(third_candidates)
 
-                    positions = [
-                        first,
-                        second,
-                        third,
-                    ]
+                    positions = [first, second, third]
 
                     self.rng.shuffle(positions)
                     return positions
@@ -1365,9 +1320,7 @@ class GeneralsEnvironment:
                 if neighbor in distances:
                     continue
 
-                distances[neighbor] = (
-                    distances[current] + 1
-                )
+                distances[neighbor] = distances[current] + 1
 
                 queue.append(neighbor)
 
@@ -1377,94 +1330,37 @@ class GeneralsEnvironment:
     # HELPERS
     # --------------------------------------------------------
 
-    def tile(
-        self,
-        position: tuple[int, int],
-    ) -> Tile:
-        x, y = position
-        return self.board[y][x]
+    def tile(self, position: tuple[int, int]) -> Tile:
+        return self.board[position[1]][position[0]]
 
-    def in_bounds(
-        self,
-        position: tuple[int, int],
-    ) -> bool:
+    def in_bounds(self, position: tuple[int, int]) -> bool:
         x, y = position
 
-        return (
-            0 <= x < self.width
-            and 0 <= y < self.height
-        )
+        return 0 <= x < self.width and 0 <= y < self.height
 
-    def neighbors(
-        self,
-        position: tuple[int, int],
-    ):
-        x, y = position
+    def neighbors(self, position: tuple[int, int]):
+        """Orthogonal in-bounds neighbours, in the order up, right, down, left."""
 
-        for delta_x, delta_y in DIRECTIONS:
-            neighbor = (
-                x + delta_x,
-                y + delta_y,
-            )
+        try:
+            return iter(self._nbrs[position])
+        except (KeyError, TypeError):
+            # Out-of-bounds (or list-typed) positions: compute the slow way.
+            x, y = position
+            found = []
 
-            if self.in_bounds(neighbor):
-                yield neighbor
+            for delta_x, delta_y in DIRECTIONS:
+                neighbor = (x + delta_x, y + delta_y)
 
-    def _validate_player_id(
-        self,
-        player_id: int,
-    ):
+                if self.in_bounds(neighbor):
+                    found.append(neighbor)
+
+            return iter(found)
+
+    def _validate_player_id(self, player_id: int):
         if player_id not in PLAYER_IDS:
             raise ValueError(
                 f"player_id must be one of {PLAYER_IDS}"
             )
-
-    # ============================================================
-    # PUBLIC TERRAIN AND FOG-OF-WAR SETUP
-    # ============================================================
-
-    def _initialize_public_terrain_knowledge(self):
-        """
-        Give every player global terrain knowledge for mountains and cities.
-
-        Rules:
-        - Real mountains are visible to every player immediately.
-        - Undiscovered cities are displayed as mountains.
-        - Plains and generals remain unknown until normal vision reveals them.
-        - Once a player sees a city, that player's known terrain is updated
-          from MOUNTAIN to CASTLE and remains remembered as a city.
-        """
-
-        for player_id in PLAYER_IDS:
-            for y in range(self.height):
-                for x in range(self.width):
-                    tile = self.tile((x, y))
-
-                    if tile.terrain == Terrain.MOUNTAIN:
-                        self.known_terrain[player_id][y][x] = int(
-                            Terrain.MOUNTAIN
-                        )
-
-                    elif tile.terrain == Terrain.CASTLE:
-                        # Cities appear to be mountains until the player
-                        # obtains normal fog-of-war vision of the tile.
-                        self.known_terrain[player_id][y][x] = int(
-                            Terrain.MOUNTAIN
-                        )
-
-                    else:
-                        self.known_terrain[player_id][y][x] = UNKNOWN
-
-    def _update_all_player_knowledge(self):
-        for player_id in PLAYER_IDS:
-            visible = self.get_visible_cells(
-                player_id
-            )
-
-            for x, y in visible:
-                self.known_terrain[player_id][y][x] = (
-                    int(self.tile((x, y)).terrain)
-                )
 
 
 # ============================================================

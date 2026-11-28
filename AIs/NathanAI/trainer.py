@@ -1,108 +1,152 @@
+"""
+Nathan's NEAT trainer.
+
+Nathan is four brains - an overlord and three specialists (explore / build / combat) - and
+each brain is evolved by its own NEAT population (see neat.py). Each generation the four
+populations are lined up by index to make `population_size` complete "teams"; each team plays
+one game; each brain is then scored on its own fitness and the four populations evolve.
+
+Same surface as the old trainer, so main.py barely changes:
+
+    trainer.population                      list of teams: {"overlord", "explore", "build", "combat"}
+    trainer.next_generation(scored)         scored = [(team, {"overlord": f, "explore": f, ...}), ...]
+
+New:
+
+    trainer.seed(team)                      drop a saved champion team into slot 0
+    trainer.save_state(path) / load_state   full checkpoint (every population, species, innovation ids)
+    trainer.summary()                       species / hidden-node counts, for the console and the visualizer
+"""
+
+import os
+import pickle
 import random
-from AIs.NathanAI.AI import AI
+
+from . import helpers
+from .neat import Genome, NeatConfig, NeatPopulation
+
+PARTS = ("overlord", "explore", "build", "combat")
+
+# (inputs, outputs) of each brain
+SHAPES = {
+    "overlord": (helpers.N_GLOBAL, 3),
+    "explore": (helpers.N_GLOBAL + helpers.N_ACTION, 1),
+    "build": (helpers.N_GLOBAL + helpers.N_ACTION, 1),
+    "combat": (helpers.N_GLOBAL + helpers.N_ACTION, 1),
+}
+
+CHECKPOINT_VERSION = 1
+
+
+def is_neat_individual(obj):
+    """True for a team made of NEAT genomes (False for the old list-of-floats teams)."""
+    return (
+        isinstance(obj, dict)
+        and all(part in obj and isinstance(obj[part], Genome) for part in PARTS)
+        and all(
+            (obj[part].n_in, obj[part].n_out) == SHAPES[part] for part in PARTS
+        )
+    )
 
 
 class NathanTrainer:
-    def __init__(self, population_size=50):
-        self.population = [GenomeManager.create_individual() for _ in range(population_size)]
-        self.mutator = Mutator()
+    def __init__(self, population_size=50, seed=None):
+        rng = random.Random(seed)
+        self.population_size = population_size
+        self.generation = 0
+        self.pops = {}
+        for part in PARTS:
+            n_in, n_out = SHAPES[part]
+            cfg = NeatConfig(pop_size=population_size)
+            # each part gets its own random stream so they evolve independently
+            self.pops[part] = NeatPopulation(n_in, n_out, cfg, random.Random(rng.random()))
+        self._refresh()
 
-    def build_ai(self, index):
-        return AI(self.population[index])
+    # ---------- teams ----------
+    def _refresh(self):
+        """Build the list of teams by lining the four populations up by index."""
+        self.population = [
+            {part: self.pops[part].genomes[i] for part in PARTS}
+            for i in range(self.population_size)
+        ]
 
-    def mutate_population(self):
-        for individual in self.population:
-            self.mutator.mutate_individual(individual)
+    def seed(self, team, index=0):
+        """Put a copy of a saved team into the populations (e.g. the champion from an earlier run)."""
+        if not is_neat_individual(team):
+            raise ValueError("not a NEAT team (old-format champions can't be loaded)")
+        for part in PARTS:
+            self.pops[part].adopt(team[part], index)
+        self._refresh()
 
+    # ---------- evolution ----------
     def next_generation(self, scored_individuals):
-        overlord_sorted = sorted(scored_individuals, key=lambda x: x[1]["overlord"], reverse=True)
-        explore_sorted = sorted(scored_individuals, key=lambda x: x[1]["explore"], reverse=True)
-        build_sorted = sorted(scored_individuals, key=lambda x: x[1]["build"], reverse=True)
-        combat_sorted = sorted(scored_individuals, key=lambda x: x[1]["combat"], reverse=True)
-        best_overlords = [x[0]["overlord"] for x in overlord_sorted[:10]]
-        best_explorers = [x[0]["explore"] for x in explore_sorted[:10]]
-        best_builders = [x[0]["build"] for x in build_sorted[:10]]
-        best_combat = [x[0]["combat"] for x in combat_sorted[:10]]
+        """
+        scored_individuals: [(team, fitness_dict), ...] or [(team, fitness_dict, anything), ...]
+        fitness_dict needs the keys "overlord", "explore", "build", "combat".
+        """
+        fitness = {part: {} for part in PARTS}
+        for item in scored_individuals:
+            team, scores = item[0], item[1]
+            for part in PARTS:
+                fitness[part][team[part].key] = float(scores[part])
 
-        new_population = [{"overlord": best_overlords[0][:], "explore": best_explorers[0][:],
-                           "build": best_builders[0][:], "combat": best_combat[0][:]}]
+        for part in PARTS:
+            self.pops[part].next_generation(fitness[part])
 
-        while len(new_population) < len(self.population):
-            child = {
-                "overlord": self.mutator.crossover_genome(random.choice(best_overlords), random.choice(best_overlords)),
-                "explore": self.mutator.crossover_genome(random.choice(best_explorers), random.choice(best_explorers)),
-                "build": self.mutator.crossover_genome(random.choice(best_builders), random.choice(best_builders)),
-                "combat": self.mutator.crossover_genome(random.choice(best_combat), random.choice(best_combat)),
-            }
-            self.mutator.mutate_individual(child)
-            new_population.append(child)
+        self.generation += 1
+        self._refresh()
 
-        self.population = new_population
+    # ---------- reporting ----------
+    def summary(self):
+        """{part: {generation, species, threshold, avg_hidden, avg_connections, max_hidden, max_connections}}"""
+        return {part: self.pops[part].summary() for part in PARTS}
 
+    def summary_line(self):
+        s = self.summary()
+        species = "/".join(str(s[p]["species"]) for p in PARTS)
+        hidden = "/".join(f"{s[p]['avg_hidden']:.1f}" for p in PARTS)
+        conns = "/".join(f"{s[p]['avg_connections']:.0f}" for p in PARTS)
+        return f"NEAT species o/e/b/c {species} | avg hidden {hidden} | avg connections {conns}"
 
-class GenomeManager:
-    SPECIALIST_INPUTS = 463
-    SPECIALIST_HIDDEN = 32
-    SPECIALIST_OUTPUTS = 8
+    # ---------- checkpoint ----------
+    def save_state(self, path):
+        data = {
+            "version": CHECKPOINT_VERSION,
+            "generation": self.generation,
+            "population_size": self.population_size,
+            "shapes": SHAPES,
+            "pops": self.pops,
+        }
+        tmp = path + ".tmp"
+        with open(tmp, "wb") as f:
+            pickle.dump(data, f)
+        os.replace(tmp, path)
 
-    OVERLORD_INPUTS = 14
-    OVERLORD_HIDDEN = 24
-    OVERLORD_OUTPUTS = 3
+    def load_state(self, path):
+        """Restore a checkpoint. Returns True if loaded; False (and keeps the current state) if the
+        file is missing, unreadable, or was made with a different population size / feature set."""
+        if not os.path.exists(path):
+            return False
+        try:
+            with open(path, "rb") as f:
+                data = pickle.load(f)
+        except Exception as error:
+            print(f"Could not read NEAT checkpoint {path}: {error}")
+            return False
 
-    @classmethod
-    def specialist_size(cls):
+        problem = None
+        if not isinstance(data, dict) or data.get("version") != CHECKPOINT_VERSION:
+            problem = "unknown checkpoint version"
+        elif data.get("shapes") != SHAPES:
+            problem = "the AI's input/output layout has changed"
+        elif data.get("population_size") != self.population_size:
+            problem = (f"it was made for population size {data.get('population_size')}, "
+                       f"this run uses {self.population_size}")
+        if problem:
+            print(f"Ignoring NEAT checkpoint {path}: {problem}.")
+            return False
 
-        return (cls.SPECIALIST_INPUTS * cls.SPECIALIST_HIDDEN + cls.SPECIALIST_HIDDEN +
-                cls.SPECIALIST_HIDDEN * cls.SPECIALIST_OUTPUTS + cls.SPECIALIST_OUTPUTS)
-
-    @classmethod
-    def overlord_size(cls):
-        return (cls.OVERLORD_INPUTS * cls.OVERLORD_HIDDEN + cls.OVERLORD_HIDDEN + cls.OVERLORD_HIDDEN *
-                cls.OVERLORD_OUTPUTS + cls.OVERLORD_OUTPUTS)
-
-    @staticmethod
-    def random_genome(length):
-        return [random.uniform(-1, 1) for _ in range(length)]
-
-    @classmethod
-    def create_individual(cls):
-        specialist = cls.specialist_size()
-        return {"overlord": cls.random_genome(cls.overlord_size()), "explore": cls.random_genome(specialist),
-                "build": cls.random_genome(specialist), "combat": cls.random_genome(specialist)}
-
-
-class Mutator:
-    def __init__(self):
-        self.genome = None
-        self.children = {}
-
-    def set_genome(self, genome):
-        self.genome = genome
-
-    def mutate_genome(self, mutation_rate=0.10, sigma=0.25):
-        for i in range(len(self.genome)):
-            if random.random() < mutation_rate:
-                self.genome[i] += random.gauss(0, sigma)
-
-    def mutate_individual(self, individual, mutation_rate=0.10, sigma=0.25):
-
-        for genome in individual.values():
-            self.genome = genome
-            self.mutate_genome(mutation_rate, sigma)
-
-    def crossover_genome(self, genome_a, genome_b):
-        split = random.randint(0, len(genome_a) - 1)
-
-        return (genome_a[:split] + genome_b[split:])
-
-    def crossover(self, parent_a, parent_b):
-        child = {}
-        for key in parent_a:
-            genome_a = parent_a[key]
-            genome_b = parent_b[key]
-
-            split = random.randint(0, len(genome_a) - 1)
-
-            child[key] = (genome_a[:split] + genome_b[split:])
-
-        return child
+        self.pops = data["pops"]
+        self.generation = data["generation"]
+        self._refresh()
+        return True
