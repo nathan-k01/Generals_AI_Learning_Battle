@@ -4,12 +4,14 @@ Nathan AI - ONE NEAT network.
 There is no overlord and no explore/build/combat split any more. Nathan is a single NEAT genome
 (see neat.py) that looks at every legal move, gives each one a score, and plays the best one:
 
-    inputs : 19 numbers describing ONE candidate move  +  18 numbers describing the whole board
+    inputs : 32 numbers describing ONE candidate move  +  18 numbers describing the whole board
     output : 1 number, "how good is this move"
 
 The board numbers include the turn, whether an enemy has been seen, how far away it is and the
-army ratio (see helpers.py), so the network CAN learn "grab land early, hit the enemy once I'm
-stronger" - but nothing in the code says so. What leans it that way is the fitness function
+army ratio, and some of the move numbers combine those with the move itself (see helpers.py), so the
+network CAN learn "grab land early, hit the enemy once I'm stronger" - but nothing in the code says so.
+The move numbers also say which way a move heads (walking around mountains), whether it undoes the
+last move, and whether it leads into a dead end. What leans it that way is the fitness function
 below, which pays for outcomes (land early, share of the board, enemy land taken, kills, winning,
 staying alive) and never for a particular kind of move.
 
@@ -201,6 +203,7 @@ class AI:
         # decision is stored with the real network values, so the visualizer can show the brain
         # "thinking". It is off for normal training games.
         self.trace = [] if record_trace else None
+        self.memory = helpers.MoveMemory()      # my own recent moves (the network itself remembers nothing)
         self.metrics = GameMetrics()
         self.tracker = None
         self._finished = False
@@ -221,13 +224,14 @@ class AI:
         cand = helpers.candidate_moves(grid, pid)
         if cand is None:
             self.metrics.passes += 1
+            self.memory.forget_last()
             if self.trace is not None:
                 self.trace.append({"turn": env.turn, "pass": True})
             env.submit_action(pid, Action.pass_action())
             return None
 
         sit = helpers.analyze(obs, grid, pid)
-        feats = helpers.action_features(grid, cand, sit, pid)
+        feats = helpers.action_features(grid, cand, sit, pid, self.memory)
         inputs = np.hstack([feats, np.broadcast_to(sit.global_vec, (feats.shape[0], sit.global_vec.size))])
 
         scores = self.net.forward(inputs)[:, 0]
@@ -255,6 +259,7 @@ class AI:
                 "move": [int(sx[k]), int(sy[k]), int(dx[k]), int(dy[k]), bool(half[k])],
             })
 
+        self.memory.record(env.turn, int(sx[k]), int(sy[k]), int(dx[k]), int(dy[k]), grid.owner.shape)
         env.submit_action(pid, action)
         return action
 

@@ -229,7 +229,7 @@ def evaluate_individual(genome, kal_weights, gen, record_replay=False, map_seed=
     # The game that gets replayed also records what Nathan's network computed on every turn.
     nathan_ai = ai1.AI(genome, player_id=NATHAN_ID, record_trace=record_replay)
     kal_ai = ai2.AI(weights=kal_weights, player_id=KAL_ID)
-    justin_ai = JustinAI(player_id=JUSTIN_ID, iterations=2)
+    justin_ai = JustinAI(player_id=JUSTIN_ID, iterations=20)
 
     while not env.game_over:
         max_turns = math.ceil((gen + 1) / 100) * 100

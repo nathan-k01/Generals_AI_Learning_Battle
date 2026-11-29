@@ -9,8 +9,14 @@ All features are small, roughly 0..1 numbers. NEAT starts with every input wired
 output, so a compact, normalized input vector matters far more than it did for the old
 463-input network.
 
-  GLOBAL features  - describe the whole situation; fed to the overlord and to every specialist
-  ACTION features  - describe one candidate move; fed to the specialist (one score per move)
+  GLOBAL features  - describe the whole situation (the same numbers for every candidate move)
+  ACTION features  - describe one candidate move (one row per legal move)
+
+The network scores every legal move from [action features + global features] and plays the best one.
+Because the global numbers are identical for every move, they cannot change WHICH move wins by
+themselves - they only matter when they are combined with a move feature. So a few ACTION features
+below are those combinations ("dest_neutral x how early it is", "attack x who is stronger"). They are
+just inputs: nothing says what weight to give them.
 """
 
 import numpy as np
@@ -29,11 +35,30 @@ GLOBAL_FEATURES = (
 )
 
 ACTION_FEATURES = (
+    # the move itself
     "sent", "source_army", "dest_mine", "dest_neutral", "dest_enemy",
     "dest_castle", "dest_general", "dest_next_to_fog", "half",
-    "capture_margin", "can_capture", "toward_enemy", "toward_fog",
+    "capture_margin", "can_capture",
+    # which way is this move heading? (+1 closer, 0 same, -1 farther; measured by WALKING around
+    # mountains, not in a straight line)
+    "toward_enemy", "toward_fog",
     "dest_friend_nbrs", "dest_enemy_nbrs", "dest_neutral_nbrs",
     "source_on_border", "source_vs_biggest", "dest_army",
+    "toward_frontier",        # nearest tile I could expand into (unowned or still unseen)
+    "toward_home",            # my general
+    "toward_enemy_general",   # an enemy general I have seen
+    "toward_castle",          # a castle I do not own
+    # memory of my own recent moves, and dead ends
+    "reverses_last",          # this move undoes the move I made last turn
+    "src_just_arrived",       # the stack I'm moving is the one I moved last turn
+    "dest_recent",            # I moved into/out of the destination tile recently (1 = last turn, fades)
+    "dest_exits",             # ways onward from the destination (0 = dead end, 1 = fully open)
+    # global situation x move (so the board-level numbers can influence the choice)
+    "neutral_early",          # dest_neutral x how early in the game it is
+    "fog_early",              # toward_fog x how early it is
+    "attack_late",            # dest_enemy x how late it is
+    "attack_ratio",           # dest_enemy x my army vs the enemy army I can see (+ stronger / - weaker)
+    "chase_ratio",            # toward_enemy x the same ratio
 )
 
 N_GLOBAL = len(GLOBAL_FEATURES)
@@ -88,6 +113,100 @@ def l1_distance(mask):
     left = np.minimum.accumulate(col - xs, axis=1) + xs
     right = np.minimum.accumulate((col + xs)[:, ::-1], axis=1)[:, ::-1] - xs
     return np.minimum(left, right).astype(np.float64)
+
+
+UNREACHABLE = 1000.0      # "distance" to a target that can't be walked to (differences of two of these are 0)
+
+_GRAPHS = {}              # passable-mask bytes -> (cell -> list index, neighbour lists)
+_LAST_FIELD = {}          # field name -> (cache key, distance array)
+
+
+def _graph(passable):
+    key = (passable.shape, passable.tobytes())
+    hit = _GRAPHS.get(key)
+    if hit is not None:
+        return hit
+    H, W = passable.shape
+    flat = np.flatnonzero(passable.ravel())
+    index = {int(c): i for i, c in enumerate(flat)}
+    nbrs = []
+    for c in flat:
+        y, x = divmod(int(c), W)
+        row = []
+        for dx, dy in DIRECTIONS:
+            ny, nx = y + dy, x + dx
+            if 0 <= ny < H and 0 <= nx < W and passable[ny, nx]:
+                row.append(index[ny * W + nx])
+        nbrs.append(row)
+    if len(_GRAPHS) > 32:
+        _GRAPHS.clear()
+    _GRAPHS[key] = (flat, nbrs)
+    return _GRAPHS[key]
+
+
+def path_distance(name, passable, target):
+    """
+    Steps needed to WALK from every cell to the nearest `target` cell, moving one tile at a time
+    over passable cells (so mountains are walls, unlike l1_distance). Cells that can't reach any
+    target get UNREACHABLE. Returns None if there is no reachable target at all.
+
+    `name` is just a cache label: a field whose inputs didn't change since last turn (my general,
+    a castle I have already seen...) is reused instead of recomputed.
+    """
+    target = target & passable
+    if not target.any():
+        return None
+    key = (passable.shape, passable.tobytes(), target.tobytes())
+    hit = _LAST_FIELD.get(name)
+    if hit is not None and hit[0] == key:
+        return hit[1]
+
+    flat, nbrs = _graph(passable)
+    tflat = target.ravel()[flat]
+    dist = [-1] * len(nbrs)
+    queue = []
+    for i in np.flatnonzero(tflat).tolist():
+        dist[i] = 0
+        queue.append(i)
+    head = 0
+    while head < len(queue):
+        u = queue[head]
+        head += 1
+        du = dist[u] + 1
+        for v in nbrs[u]:
+            if dist[v] < 0:
+                dist[v] = du
+                queue.append(v)
+
+    out = np.full(passable.size, UNREACHABLE)
+    d = np.asarray(dist, dtype=np.float64)
+    out[flat] = np.where(d < 0, UNREACHABLE, d)
+    out = out.reshape(passable.shape)
+    _LAST_FIELD[name] = (key, out)
+    return out
+
+
+class MoveMemory:
+    """
+    What Nathan remembers about ITS OWN recent moves (the network has no memory of its own, so a
+    stack could otherwise step to a tile and straight back, forever). AI.py calls record() after
+    each move and forget_last() after a pass.
+    """
+    RECENT_FADE = 8.0       # turns for the "dest_recent" signal to fade to 37%
+
+    def __init__(self):
+        self.last = None        # (source_x, source_y, dest_x, dest_y) of last turn's move, or None
+        self.touched = None     # H x W: the turn a tile was last a source or destination of my moves
+
+    def record(self, turn, sx, sy, dx, dy, shape):
+        if self.touched is None or self.touched.shape != shape:
+            self.touched = np.full(shape, -1e6)
+        self.touched[sy, sx] = turn
+        self.touched[dy, dx] = turn
+        self.last = (sx, sy, dx, dy)
+
+    def forget_last(self):
+        self.last = None
 
 
 def _lg(x):
@@ -152,8 +271,15 @@ def analyze(obs, grid, pid):
     s.neutral_seen = int(neutral_open.sum())
     s.frontline_army = int(army[border].sum())
 
-    s.dist_enemy = l1_distance(enemy)
-    s.dist_unknown = l1_distance(unknown)
+    # Walking distances (mountains are walls). One field per thing worth heading for; each is None
+    # when there is nothing of that kind to head for.
+    s.dist_enemy = path_distance("enemy", passable, enemy)
+    s.dist_unknown = path_distance("unknown", passable, unknown)
+    s.dist_frontier = path_distance("frontier", passable, neutral_open | unknown)
+    s.dist_home = path_distance("home", passable, mine & (terrain == T_GENERAL))
+    s.dist_enemy_general = path_distance("enemy_general", passable, ~mine & (terrain == T_GENERAL))
+    s.dist_castle = path_distance("castle", passable, ~mine & (terrain == T_CASTLE))
+    s.open_nb = neighbor_count(passable)          # how many neighbours a tile can be left through
     s.friend_nb = neighbor_count(mine)
     s.enemy_nb = neighbor_count(enemy)
     s.neutral_nb = neighbor_count(neutral_open)
@@ -165,6 +291,9 @@ def analyze(obs, grid, pid):
         ratio = 0.0
 
     seen_castles = int((vis & (terrain == T_CASTLE) & ~mine).sum())
+    s.turn = int(obs["turn"])
+    s.turn_frac = obs["turn"] / max(1, obs["max_turns"])
+    s.ratio = ratio
 
     s.global_vec = np.array([
         obs["turn"] / max(1, obs["max_turns"]),
@@ -226,7 +355,15 @@ def candidate_moves(grid, pid):
             np.concatenate([cdy, cdy]), np.concatenate([cdx, cdx]), half)
 
 
-def action_features(grid, cand, sit, pid):
+def _toward(field, sy, sx, dy, dx):
+    """+1 if the move ends closer to the target than it started, -1 if farther, 0 if the same / no target."""
+    if field is None:
+        return np.zeros(sy.size)
+    return np.clip(field[sy, sx] - field[dy, dx], -1, 1)
+
+
+def action_features(grid, cand, sit, pid, memory=None):
+    """One row of ACTION_FEATURES per candidate move. `memory` is a MoveMemory (or None = no memory)."""
     sy, sx, dy, dx, half = cand
     owner, army, terrain = grid.owner, grid.army, grid.terrain
 
@@ -243,17 +380,28 @@ def action_features(grid, cand, sit, pid):
     not_mine = ~dest_mine
     can_capture = not_mine & (sent > d_army)
 
-    if sit.dist_enemy is not None:
-        toward_enemy = np.clip(sit.dist_enemy[sy, sx] - sit.dist_enemy[dy, dx], -1, 1)
-    else:
-        toward_enemy = np.zeros(sy.size)
-    if sit.dist_unknown is not None:
-        toward_fog = np.clip(sit.dist_unknown[sy, sx] - sit.dist_unknown[dy, dx], -1, 1)
-    else:
-        toward_fog = np.zeros(sy.size)
+    toward_enemy = _toward(sit.dist_enemy, sy, sx, dy, dx)
+    toward_fog = _toward(sit.dist_unknown, sy, sx, dy, dx)
 
     margin = np.where(not_mine, np.tanh((sent - d_army) / 20.0), 0.0)
 
+    # --- memory of my own recent moves ---
+    n = sy.size
+    reverses_last = np.zeros(n)
+    src_just_arrived = np.zeros(n)
+    dest_recent = np.zeros(n)
+    if memory is not None:
+        if memory.last is not None:
+            lsx, lsy, ldx, ldy = memory.last
+            reverses_last = ((sx == ldx) & (sy == ldy) & (dx == lsx) & (dy == lsy)).astype(np.float64)
+            src_just_arrived = ((sx == ldx) & (sy == ldy)).astype(np.float64)
+        if memory.touched is not None and memory.touched.shape == owner.shape:
+            dest_recent = np.exp(-(sit.turn - memory.touched[dy, dx]) / MoveMemory.RECENT_FADE)
+
+    # ways onward from the destination: its walkable neighbours, not counting the tile I come from
+    dest_exits = np.clip((sit.open_nb[dy, dx] - 1) / 3.0, 0.0, 1.0)
+
+    early = 1.0 - sit.turn_frac
     cols = [
         _lg(sent),
         _lg(src_army),
@@ -274,5 +422,20 @@ def action_features(grid, cand, sit, pid):
         sit.border[sy, sx],
         src_army / max(sit.biggest, 1),
         _lg(d_army),
+        _toward(sit.dist_frontier, sy, sx, dy, dx),
+        _toward(sit.dist_home, sy, sx, dy, dx),
+        _toward(sit.dist_enemy_general, sy, sx, dy, dx),
+        _toward(sit.dist_castle, sy, sx, dy, dx),
+        reverses_last,
+        src_just_arrived,
+        dest_recent,
+        dest_exits,
+        dest_neutral * early,
+        toward_fog * early,
+        dest_enemy * sit.turn_frac,
+        dest_enemy * sit.ratio,
+        toward_enemy * sit.ratio,
     ]
-    return np.column_stack(cols).astype(np.float64)
+    out = np.column_stack(cols).astype(np.float64)
+    assert out.shape[1] == N_ACTION, (out.shape, N_ACTION)
+    return out

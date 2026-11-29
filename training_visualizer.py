@@ -942,7 +942,8 @@ def draw_brain(x, y, w, h):
         draw_text("every legal move gets a score; Nathan plays the highest", BODY, MUTED, (x + 10, y + 46))
 
     pos = layout["pos"]
-    label_font = TINY if layout["n_in"] <= 26 else get_font(11)       # 37 inputs need a smaller font
+    n_in_drawn = layout["n_in"]
+    label_font = TINY if n_in_drawn <= 26 else get_font(11) if n_in_drawn <= 38 else get_font(9)   # many inputs need a smaller font
 
     # ---- connections (dimmer = weak, brighter = more signal right now) ----
     edges = layout["edges"]
