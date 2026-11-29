@@ -51,7 +51,6 @@ from typing import Any, Optional
 
 import pygame
 
-
 # ============================================================
 # CONSTANTS
 # ============================================================
@@ -244,7 +243,7 @@ class GeneralsEnvironment:
         self,
         seed: Optional[int] = None,
         fog_of_war: bool = True,
-        max_turns: int = 400,
+        max_turns: int =1500,
     ):
         self.fog_of_war = fog_of_war
         self.max_turns = max_turns

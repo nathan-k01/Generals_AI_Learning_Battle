@@ -1,6 +1,7 @@
 # ==========================================================================
-# main.py  -  training script (Nathan = NEAT, Kal = greedy weights, Justin = his own AI)
+# main.py  -  training script (Nathan = one NEAT network, Kal = greedy weights, Justin = his own AI)
 # ==========================================================================
+import math
 import os
 
 os.environ["PYGAME_HIDE_SUPPORT_PROMPT"] = "1"
@@ -27,7 +28,8 @@ JUSTIN_ID = 2
 ALL_IDS = (NATHAN_ID, KAL_ID, JUSTIN_ID)
 
 CHAMPION_FILE = "best_ever.pkl"
-CHECKPOINT_FILE = "nathan_neat_state.pkl"     # every NEAT population, so a restart continues where it stopped
+CHECKPOINT_FILE = "nathan_neat_state.pkl"     # the whole NEAT population, so a restart continues where it stopped
+ENGINE_TAG = "neat-single"                    # marks training_history.pkl as made by the single-network Nathan
 BEST_KAL_FILE = "best_kal.pkl"
 HISTORY_FILE = "training_history.pkl"
 REPLAY_FILE = "live_replay.pkl"
@@ -35,15 +37,18 @@ HISTORY_LIMIT = 500
 
 POPULATION_SIZE = 50
 
-# Names the visualizer puts on each brain's inputs and outputs. A specialist is fed the 19 per-move
-# features first and then the 18 whole-board features (same order as AIs/NathanAI/AI.py).
-_GLOBAL = list(ai1_helpers.GLOBAL_FEATURES)
-_ACTION = list(ai1_helpers.ACTION_FEATURES)
+# True: every game in a generation is played on the SAME map (a new map each generation). Selection compares
+# Nathans within a generation, so this takes map luck out of the comparison - in tests, the early-game land
+# number then depends only on the network, not on which map it drew. The side effect is that the generation
+# average on the graphs now moves a little with how easy that generation's map was.
+# False: a different random map for every game (the old behaviour).
+SHARED_MAP_PER_GENERATION = True
+
+# Names the visualizer puts on Nathan's inputs and output. The network is fed the 19 per-move features
+# first and then the 18 whole-board features (same order as AIs/NathanAI/AI.py).
 BRAIN_LABELS = {
-    "overlord": {"inputs": _GLOBAL, "outputs": ["Explore", "Build", "Combat"]},
-    "explore": {"inputs": _ACTION + _GLOBAL, "outputs": ["Move score"]},
-    "build": {"inputs": _ACTION + _GLOBAL, "outputs": ["Move score"]},
-    "combat": {"inputs": _ACTION + _GLOBAL, "outputs": ["Move score"]},
+    "inputs": list(ai1_helpers.ACTION_FEATURES) + list(ai1_helpers.GLOBAL_FEATURES),
+    "outputs": ["Move score"],
 }
 
 # Your original main.py never called Kal's next_generation(), so Kal's 50 weight sets stayed fixed.
@@ -88,23 +93,33 @@ def archive_old_file(path, label):
     return new_path
 
 
-def brains_to_dicts(team):
-    """A team of NEAT genomes as plain dicts, so the visualizer can load them without the AI code."""
-    return {part: team[part].to_dict() for part in ai1_trainer.PARTS}
-
-
 def flatten_neat_summary(neat_summary):
     """One flat row of NEAT numbers for the training history (the graphs read flat keys)."""
-    row = {}
-    for part, s in neat_summary.items():
-        row[f"neat_{part}_species"] = s["species"]
-        row[f"neat_{part}_threshold"] = s["threshold"]
-        row[f"neat_{part}_avg_hidden"] = s["avg_hidden"]
-        row[f"neat_{part}_max_hidden"] = s["max_hidden"]
-        row[f"neat_{part}_avg_conns"] = s["avg_connections"]
-        row[f"neat_{part}_max_conns"] = s["max_connections"]
-        row[f"neat_{part}_sizes"] = s["species_sizes"]
-    return row
+    s_ = neat_summary
+    return {
+        "neat_species": s_["species"],
+        "neat_threshold": s_["threshold"],
+        "neat_avg_hidden": s_["avg_hidden"],
+        "neat_max_hidden": s_["max_hidden"],
+        "neat_avg_conns": s_["avg_connections"],
+        "neat_max_conns": s_["max_connections"],
+        "neat_sizes": s_["species_sizes"],
+    }
+
+
+def behaviour_summary(results):
+    """
+    What Nathan's moves were FOR, over the whole population: how often a move reached for new land,
+    shuffled troops around, or hit an enemy tile - separately for the early game and the rest.
+    Nothing forces these numbers; they show what evolution has found.
+    """
+    out = {}
+    for phase, label in ((0, "early"), (1, "late")):
+        counts = [sum(r["metrics"]["intents"][phase][i] for r in results) for i in range(3)]
+        total = sum(counts) or 1
+        for i, name in enumerate(ai1.INTENT_NAMES):
+            out[f"{label}_{name}"] = counts[i] / total
+    return out
 
 
 def compute_board_stats(board):
@@ -168,7 +183,7 @@ def load_best_kal():
 
 
 def load_champion():
-    """The saved best Nathan team, or None. A champion from the old (non-NEAT) Nathan is archived."""
+    """The saved best Nathan, or None. A champion from an older Nathan (list of weights, or the four-brain NEAT one) is archived."""
     if not os.path.exists(CHAMPION_FILE):
         return None
     try:
@@ -176,26 +191,26 @@ def load_champion():
             champion = pickle.load(f)
         if ai1_trainer.is_neat_individual(champion.get("genome")):
             return champion
-        reason = "pre_neat"
+        reason = "older_nathan"
     except Exception as e:
         print("Could not read best_ever.pkl:", e)
         reason = "unreadable"
 
-    print("The saved champion is not a NEAT champion (old Nathan format or unreadable) - starting a new lineage.")
+    print("The saved champion is not from this version of Nathan (older format or unreadable) - starting a new lineage.")
     archive_old_file(CHAMPION_FILE, reason)
     return None
 
 
 def load_history():
-    """Training history for the graphs. History from the old Nathan is on a different fitness scale, so it is archived."""
+    """Training history for the graphs. History from an older Nathan is on a different fitness scale, so it is archived."""
     if not os.path.exists(HISTORY_FILE):
         return []
     try:
         with open(HISTORY_FILE, "rb") as f:
             history = pickle.load(f)
-        if not history or history[0].get("engine") == "neat":
+        if not history or history[0].get("engine") == ENGINE_TAG:
             return history
-        reason = "pre_neat"
+        reason = "older_nathan"
     except Exception as e:
         print("Could not read training_history.pkl:", e)
         reason = "unreadable"
@@ -207,32 +222,31 @@ def load_history():
 # ==========================================================
 # One game
 # ==========================================================
-def evaluate_individual(individual, kal_weights, record_replay=False):
+def evaluate_individual(genome, kal_weights, gen, record_replay=False, map_seed=None):
     turn_history = []
-    env = generals_game.GeneralsEnvironment()
+    env = generals_game.GeneralsEnvironment(seed=map_seed)
 
-    # The game that gets replayed also records what Nathan's networks computed on every turn.
-    nathan_ai = ai1.AI(individual, player_id=NATHAN_ID, record_trace=record_replay)
+    # The game that gets replayed also records what Nathan's network computed on every turn.
+    nathan_ai = ai1.AI(genome, player_id=NATHAN_ID, record_trace=record_replay)
     kal_ai = ai2.AI(weights=kal_weights, player_id=KAL_ID)
     justin_ai = JustinAI(player_id=JUSTIN_ID, iterations=2)
 
     while not env.game_over:
+        max_turns = math.ceil((gen + 1) / 100) * 100
+        env.max_turns = max_turns
+
         if env.turn == 0:
             for p in env.get_active_players():
                 env.submit_action(p, env.get_legal_actions(p, include_pass=True)[0])
 
         justin_ai.take_turn(env)
         kal_ai.take_turn(env)
-        nathan_ai.take_turn(env)
-
-        if (not env.game_over and not env.has_player_submitted(NATHAN_ID)
-                and NATHAN_ID not in env.eliminated_players):
-            env.submit_action(NATHAN_ID, generals_game.Action.pass_action())
+        nathan_ai.take_turn(env)      # always submits (a move or a pass), so no fallback is needed
 
         if record_replay:
             turn_history.append(env.get_full_state())
 
-    nathan_ai.get_overlord_fitness(env)
+    nathan_ai.finish_game(env)
     kal_ai.finish_game(env)
 
     # Final standings for all three players (used for win rate / land share graphs)
@@ -251,14 +265,13 @@ def evaluate_individual(individual, kal_weights, record_replay=False):
     }
 
     return {
-        "individual": individual,
+        "individual": genome,
         "metrics": {
-            "explore": nathan_ai.metrics.explore_fitness,
-            "build": nathan_ai.metrics.build_fitness,
-            "combat": nathan_ai.metrics.combat_fitness,
-            "overlord": nathan_ai.metrics.overlord_fitness,
-            "usage": nathan_ai.metrics.strategy_usage.copy(),
-            "eliminations": nathan_ai.metrics.total_eliminations,
+            "fitness": nathan_ai.metrics.fitness,
+            "parts": dict(nathan_ai.metrics.parts),        # points earned per fitness part (they add up to fitness)
+            "raw": dict(nathan_ai.metrics.raw),            # the numbers behind each part
+            "intents": [list(row) for row in nathan_ai.metrics.intents],
+            "eliminations": nathan_ai.metrics.eliminations,
         },
         "kal_outcome": kal_ai.outcome,
         "kal_land_share": kal_ai.final_territory_share,
@@ -281,19 +294,23 @@ if __name__ == "__main__":
 
     champion = load_champion()
     highest_fitness = champion["fitness"] if champion else float("-inf")
+
     generation = 0
 
-    # --- bring Nathan's NEAT populations back, or start them ---
+    # --- bring Nathan's NEAT population back, or start it ---
     if nate_trainer.load_state(CHECKPOINT_FILE):
         generation = nate_trainer.generation
-        print(f"Resumed NEAT populations at generation {generation}  ({nate_trainer.summary_line()})")
-    elif champion is not None:
-        nate_trainer.seed(champion["genome"])
-        generation = champion["generation"] + 1
-        print(f"No checkpoint found - seeded slot 0 with the saved champion (generation {champion['generation']}, "
-              f"fitness {champion['fitness']:.2f}); the rest start fresh.")
+        print(f"Resumed the NEAT population at generation {generation}  ({nate_trainer.summary_line()})")
     else:
-        print("Starting a new NEAT lineage.")
+        if os.path.exists(CHECKPOINT_FILE):          # there is a checkpoint but it can't be used: keep it, don't overwrite it
+            archive_old_file(CHECKPOINT_FILE, "unusable")
+        if champion is not None:
+            nate_trainer.seed(champion["genome"])
+            generation = champion["generation"] + 1
+            print(f"No checkpoint found - seeded slot 0 with the saved champion (generation {champion['generation']}, "
+                  f"fitness {champion['fitness']:.2f}); the rest start fresh.")
+        else:
+            print("Starting a new NEAT lineage.")
     nate_trainer.generation = generation
 
     training_history = load_history()
@@ -303,9 +320,10 @@ if __name__ == "__main__":
         while True:
             generation_start = time.time()
 
-            # Slot 0 is always the best team of the previous generation, so that is the game that gets replayed.
+            # Slot 0 is always the best Nathan of the previous generation, so that is the game that gets replayed.
+            map_seed = random.randrange(1 << 62) if SHARED_MAP_PER_GENERATION else None
             args = [
-                (individual, kal_weights, i == 0)
+                (individual, kal_weights, generation, i == 0, map_seed)
                 for i, (individual, kal_weights)
                 in enumerate(zip(nate_trainer.population, kal_trainer.population))
             ]
@@ -326,16 +344,23 @@ if __name__ == "__main__":
             draw_rate = draws / n_games
 
             # ---------------- Nathan fitness ----------------
-            scored = sorted(results, key=lambda r: r["metrics"]["overlord"], reverse=True)
+            scored = sorted(results, key=lambda r: r["metrics"]["fitness"], reverse=True)
 
             best_result = scored[0]
             best_individual = best_result["individual"]
             best_metrics = best_result["metrics"]
-            best_fitness = best_metrics["overlord"]
+            best_fitness = best_metrics["fitness"]
 
-            nathan_fitnesses = [r["metrics"]["overlord"] for r in results]
+            nathan_fitnesses = [r["metrics"]["fitness"] for r in results]
             average_fitness = sum(nathan_fitnesses) / n_games
             worst_fitness = min(nathan_fitnesses)
+
+            # average points each fitness part contributed across the population, and what the moves were for
+            avg_parts = {p: sum(r["metrics"]["parts"][p] for r in results) / n_games for p in ai1.FITNESS_PARTS}
+            behaviour = behaviour_summary(results)
+            avg_early_land = sum(r["metrics"]["raw"]["early_land"] for r in results) / n_games
+            avg_captured = sum(r["metrics"]["raw"]["captured"] for r in results) / n_games
+            total_kills = sum(r["metrics"]["eliminations"] for r in results)
 
             recorded_result = next((r for r in results if r["turn_history"]), None)
             first_match_history = recorded_result["turn_history"] if recorded_result else []
@@ -346,9 +371,9 @@ if __name__ == "__main__":
                 champion = {
                     "generation": generation,
                     "fitness": best_fitness,
-                    "explore": best_metrics["explore"],
-                    "build": best_metrics["build"],
-                    "combat": best_metrics["combat"],
+                    "parts": best_metrics["parts"],
+                    "raw": best_metrics["raw"],
+                    "intents": best_metrics["intents"],
                     "genome": best_individual,
                 }
 
@@ -383,15 +408,7 @@ if __name__ == "__main__":
             # ---------------- Evolve ----------------
             evolve_start = time.time()
 
-            nate_trainer.next_generation([
-                (r["individual"], {
-                    "overlord": r["metrics"]["overlord"],
-                    "explore": r["metrics"]["explore"],
-                    "build": r["metrics"]["build"],
-                    "combat": r["metrics"]["combat"],
-                })
-                for r in results
-            ])
+            nate_trainer.next_generation([(r["individual"], r["metrics"]["fitness"]) for r in results])
             nate_trainer.save_state(CHECKPOINT_FILE)
 
             if EVOLVE_KAL:
@@ -404,7 +421,7 @@ if __name__ == "__main__":
 
             # ---------------- History (for the growth graphs) ----------------
             training_history.append({
-                "engine": "neat",
+                "engine": ENGINE_TAG,
                 "generation": generation,
                 "generation_time": generation_time,
 
@@ -421,6 +438,13 @@ if __name__ == "__main__":
                 "nathan_avg_fitness": average_fitness,
                 "kal_best_fitness": best_kal_fitness,
                 "kal_avg_fitness": kal_avg_fitness,
+
+                # points each fitness part added, on average, across the 50 games
+                **{f"nathan_part_{p}": v for p, v in avg_parts.items()},
+                # what Nathan's moves were for: share of moves that expanded / reshuffled / attacked, early vs later
+                **{f"nathan_move_{k}": v for k, v in behaviour.items()},
+                "nathan_captured": avg_captured,
+                "nathan_kills": total_kills,
 
                 **flatten_neat_summary(neat_summary),
             })
@@ -443,11 +467,11 @@ if __name__ == "__main__":
                     "best_fitness": best_fitness,
                     "avg_fitness": average_fitness,
                     "worst_fitness": worst_fitness,
-                    "explore": best_metrics["explore"],
-                    "build": best_metrics["build"],
-                    "combat": best_metrics["combat"],
-                    "overlord": best_metrics["overlord"],
-                    "usage": best_metrics["usage"],
+                    "parts": best_metrics["parts"],          # fitness points per part for this generation's best game
+                    "raw": best_metrics["raw"],
+                    "intents": best_metrics["intents"],
+                    "avg_parts": avg_parts,
+                    "behaviour": behaviour,
                 },
                 "kal": {
                     **kal_summary,
@@ -460,29 +484,32 @@ if __name__ == "__main__":
                 "best_nathan": {
                     "generation": champion["generation"],
                     "fitness": champion["fitness"],
-                    "explore": champion["explore"],
-                    "build": champion["build"],
-                    "combat": champion["combat"],
-                    # [hidden nodes, enabled connections] of each of the champion's four brains
-                    "complexity": {
-                        part: list(champion["genome"][part].complexity())
-                        for part in ai1_trainer.PARTS
-                    },
+                    "parts": champion["parts"],
+                    "raw": champion["raw"],
+                    "intents": champion["intents"],
+                    # [hidden nodes, enabled connections] of the champion's network
+                    "complexity": list(champion["genome"].complexity()),
                 },
                 "best_kal": best_kal,     # generation, fitness, weights
 
                 # NEAT growth of the population that will play the NEXT generation
-                # {overlord/explore/build/combat: {species, threshold, avg_hidden, avg_connections,
-                #                                  max_hidden, max_connections, species_sizes}}
+                # {species, threshold, avg_hidden, avg_connections, max_hidden, max_connections, species_sizes}
                 "neat": neat_summary,
 
-                # What the visualizer needs to draw Nathan's brains
-                "nathan_brains": {
+                # What the visualizer needs to draw Nathan's network
+                "nathan_brain": {
                     "labels": BRAIN_LABELS,
-                    "replay": brains_to_dicts(recorded_result["individual"]) if recorded_result else None,
+                    "replay": recorded_result["individual"].to_dict() if recorded_result else None,
                     "replay_trace": recorded_result["trace"] if recorded_result else None,
                     "replay_metrics": recorded_result["metrics"] if recorded_result else None,
-                    "champion": brains_to_dicts(champion["genome"]),
+                    "champion": champion["genome"].to_dict(),
+                },
+
+                # So the visualizer can label the fitness breakdown
+                "fitness_spec": {
+                    "weights": dict(ai1.FITNESS_WEIGHTS),
+                    "early_turns": ai1.EARLY_TURNS,
+                    "intent_names": list(ai1.INTENT_NAMES),
                 },
 
                 "generation_history": training_history,
@@ -499,6 +526,13 @@ if __name__ == "__main__":
                 f"Justin {justin_summary['win_rate']:.0%} "
                 f"Draw {draw_rate:.0%} | "
                 f"Best fitness: Nathan {best_fitness:.2f} Kal {best_kal_fitness:.3f}"
+            )
+            print(
+                f"Nathan avg {average_fitness:.1f} | avg points: "
+                + " ".join(f"{p[:4]} {v:.1f}" for p, v in avg_parts.items())
+                + f" | early land {avg_early_land:.1%} of map"
+                + f" | early moves expand {behaviour['early_expand']:.0%}"
+                + f" | later moves attack {behaviour['late_attack']:.0%} | kills {total_kills}"
             )
             print(nate_trainer.summary_line())
 

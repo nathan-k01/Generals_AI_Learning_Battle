@@ -1,38 +1,52 @@
 """
-Nathan AI - NEAT version.
+Nathan AI - ONE NEAT network.
 
-Same shape as before: an OVERLORD picks a strategy each turn (explore / build / combat) and
-the chosen SPECIALIST picks the move. What changed:
+There is no overlord and no explore/build/combat split any more. Nathan is a single NEAT genome
+(see neat.py) that looks at every legal move, gives each one a score, and plays the best one:
 
-  * All four brains are NEAT genomes (see neat.py), so their topology evolves.
-  * A specialist no longer maps "output k -> k-th candidate move". It scores EVERY legal move
-    with one small shared network (move features + situation features -> one number) and
-    plays the best-scoring one. That is a far better fit for NEAT: tiny inputs, one output,
-    and the same skill applies wherever on the board the move is.
-  * Decisions only use what the fogged observation shows (no peeking at the true board).
-    The true board is still used to compute REWARDS, which is fine because rewards are only
-    a training signal.
-  * Fixed from the old version: neutral tiles were never counted, the neutral/castle move
-    bonuses never fired, the overlord fitness counted the per-turn rewards twice, and
-    total_eliminations was never incremented.
+    inputs : 19 numbers describing ONE candidate move  +  18 numbers describing the whole board
+    output : 1 number, "how good is this move"
+
+The board numbers include the turn, whether an enemy has been seen, how far away it is and the
+army ratio (see helpers.py), so the network CAN learn "grab land early, hit the enemy once I'm
+stronger" - but nothing in the code says so. What leans it that way is the fitness function
+below, which pays for outcomes (land early, share of the board, enemy land taken, kills, winning,
+staying alive) and never for a particular kind of move.
+
+Decisions use only the fogged observation (no peeking at the true board). The true board is used
+only to compute the fitness, which is just a training signal.
 """
-
-import math
-import random
-from dataclasses import dataclass
 
 import numpy as np
 
 from . import helpers
 from .neat import FeedForwardNetwork
-from Game.generals_game import Action
+from Game.generals_game import Action, Terrain
 
 PLAYER_ID = 0
 
-# The overlord ignores its network this often and picks a random strategy (kept from the old AI).
-RANDOM_STRATEGY_CHANCE = 0.20
+# --- what a move was *for* (only used to describe behaviour afterwards; the network never sees it) ---
+INTENT_NAMES = ("expand", "reposition", "attack")      # onto unowned/unknown land, within my land, onto an enemy tile
+_COL_MINE = helpers.ACTION_FEATURES.index("dest_mine")
+_COL_ENEMY = helpers.ACTION_FEATURES.index("dest_enemy")
 
-STRATEGY_NAMES = {0: "explore", 1: "build", 2: "combat"}
+# --- fitness ---------------------------------------------------------------------------------
+EARLY_TURNS = 100      # the "early game" for the expansion reward (a game is 400 turns)
+
+# Points each part is worth. A hand-written "expand, don't fight" policy scores about 25-30 against Kal
+# and Justin, so the points beyond that have to come from beating the other players (taking their land,
+# eliminating them, winning). Expansion is weighted heavily on purpose: it is the first thing the AI has
+# to get right, and it is the cleanest signal (early land depends on the network, not on the opponents).
+FITNESS_WEIGHTS = {
+    "expansion": 100.0,   # x average share of the map owned during the first EARLY_TURNS turns (0..~0.4)
+    "dominance": 30.0,    # x average share of land+army held against the other players, whole game (0..1)
+    "conquest": 60.0,     # x (enemy tiles captured - tiles lost to enemies) / map size
+    "kills": 20.0,        # per player eliminated by Nathan
+    "victory": 30.0,      # for winning, plus up to 20 more for winning sooner
+    "survival": 12.0,     # x fraction of the game Nathan stayed alive
+}
+FITNESS_PARTS = tuple(FITNESS_WEIGHTS)
+WIN_SPEED_BONUS = 20.0
 
 
 # ============================================================
@@ -40,56 +54,139 @@ STRATEGY_NAMES = {0: "explore", 1: "build", 2: "combat"}
 # ============================================================
 
 class GameMetrics:
+    """Everything one game tells us about Nathan. `fitness` is the number evolution uses."""
+
     def __init__(self):
-        self.records = []
-        self.explore_fitness = 0.0
-        self.build_fitness = 0.0
-        self.combat_fitness = 0.0
-        self.overlord_fitness = 0.0
-        self.strategy_usage = {0: 0, 1: 0, 2: 0}
-        self.combat_opportunities = 0
-        self.strategy_history = []
-        self.total_eliminations = 0
-        self.pending_record = None
+        self.fitness = 0.0
+        self.parts = {p: 0.0 for p in FITNESS_PARTS}     # points earned per part (they add up to `fitness`)
+        self.raw = {}                                    # the un-weighted numbers behind each part
+        self.intents = [[0, 0, 0], [0, 0, 0]]            # [early, late] x [expand, reposition, attack] move counts
+        self.passes = 0
+        self.eliminations = 0
 
 
-@dataclass
-class TurnRecord:
-    turn: int
-    strategy_id: int
-    before: dict          # true-state snapshot when the move was chosen
-    enemy_seen: bool
-    neutral_seen: int
+class FitnessTracker:
+    """Collects the numbers behind the fitness while the game is played, then scores it."""
+
+    def __init__(self, pid, env):
+        self.pid = pid
+        self.max_turns = env.max_turns
+        self.passable = max(1, sum(1 for row in env.board for t in row if t.terrain != Terrain.MOUNTAIN))
+
+        self.early_cover = []        # my land / passable on each early turn
+        self.dominance_sum = 0.0     # sum over turns of my share of land+army
+        self.last_turn = 0           # last turn Nathan was alive to be observed
+        self.last_share = 0.0
+        self.last_cover = 0.0
+        self.captured = 0            # enemy tiles Nathan took in battle
+        self.lost = 0                # Nathan tiles that enemies took in battle
+        self.eliminations = 0
+        self._seen_result = None
+
+    # ---- called once per turn, from AI.take_turn ----
+    def observe(self, env, land, army):
+        self._read_turn_result(env)
+        turn = env.turn
+        if turn <= self.last_turn:
+            return
+
+        enemy_land = enemy_army = 0
+        for p in env.get_active_players():
+            if p != self.pid:
+                l, a, _ = env.get_stats(p)
+                enemy_land += l
+                enemy_army += a
+
+        land_share = land / (land + enemy_land) if land + enemy_land else 0.0
+        army_share = army / (army + enemy_army) if army + enemy_army else 0.0
+        share = 0.5 * land_share + 0.5 * army_share
+        cover = land / self.passable
+
+        # If a turn was never observed (the game loop skipped it), count it as the previous turn again.
+        for skipped in range(self.last_turn + 1, turn):
+            if skipped <= EARLY_TURNS:
+                self.early_cover.append(self.last_cover)
+            self.dominance_sum += self.last_share
+        if turn <= EARLY_TURNS:
+            self.early_cover.append(cover)
+        self.dominance_sum += share
+        self.last_turn = turn
+        self.last_share = share
+        self.last_cover = cover
+
+    def _read_turn_result(self, env):
+        """Battles and eliminations from the engine's log of the turn that was just resolved."""
+        result = getattr(env, "last_turn_result", None) or {}
+        turn = result.get("resolved_turn")
+        if turn is None or turn == self._seen_result:
+            return
+        self._seen_result = turn
+        pid = self.pid
+        for b in result.get("battles", ()):
+            before, after = b["previous_owner"], b["new_owner"]
+            if after == pid and before >= 0 and before != pid:
+                self.captured += 1
+            elif before == pid and after >= 0 and after != pid:
+                self.lost += 1
+        for e in result.get("eliminations", ()):
+            if e.get("capturing_player") == pid:
+                self.eliminations += 1
+
+    # ---- called once, when the game is over ----
+    def score(self, env, metrics):
+        pid = self.pid
+        alive = pid not in env.eliminated_players
+        winner = env.winner == pid
+        end_turn = env.turn
+
+        if alive:
+            land, army, _ = env.get_stats(pid)
+            self.observe(env, land, army)             # the final position (also reads the last turn's log)
+        else:
+            self._read_turn_result(env)
+
+        # Turns that were never observed: a winner keeps winning until the clock runs out, an
+        # eliminated player holds nothing, and a timed-out game has none left.
+        if alive:
+            self.dominance_sum += (self.max_turns - self.last_turn) * (1.0 if winner else self.last_share)
+        early = list(self.early_cover)
+        if alive and early and len(early) < EARLY_TURNS:
+            early += [early[-1]] * (EARLY_TURNS - len(early))
+        expansion = sum(early) / EARLY_TURNS            # missing turns (eliminated early) count as 0
+
+        dominance = self.dominance_sum / self.max_turns
+        swing = self.captured - self.lost
+        conquest = max(-0.3, min(0.6, swing / self.passable))
+        survival = 1.0 if alive else self.last_turn / self.max_turns
+        victory = (1.0 + WIN_SPEED_BONUS / FITNESS_WEIGHTS["victory"] * (1.0 - end_turn / self.max_turns)) if winner else 0.0
+
+        terms = {
+            "expansion": expansion,
+            "dominance": dominance,
+            "conquest": conquest,
+            "kills": float(self.eliminations),
+            "victory": victory,
+            "survival": survival,
+        }
+        for p in FITNESS_PARTS:
+            metrics.parts[p] = FITNESS_WEIGHTS[p] * terms[p]
+        metrics.fitness = sum(metrics.parts.values())
+        metrics.eliminations = self.eliminations
+        metrics.raw = {
+            "early_land": expansion,                     # average share of the map owned in the first EARLY_TURNS turns
+            "dominance": dominance,
+            "captured": self.captured,
+            "lost": self.lost,
+            "eliminations": self.eliminations,
+            "winner": bool(winner),
+            "alive": bool(alive),
+            "turns": end_turn,
+        }
+        return metrics.fitness
 
 
 # ============================================================
-# Brains
-# ============================================================
-
-class OverlordAI:
-    def __init__(self, genome, rng=None):
-        self.net = FeedForwardNetwork(genome)
-        self.rng = rng or random.Random()
-        self.last_random = False          # True when the last pick was the random-strategy override
-
-    def choose_strategy(self, global_vec):
-        self.last_random = self.rng.random() < RANDOM_STRATEGY_CHANCE
-        if self.last_random:
-            return self.rng.randrange(3)
-        return int(np.argmax(self.net.forward(global_vec[None, :])[0]))
-
-
-class SpecialistAI:
-    def __init__(self, genome):
-        self.net = FeedForwardNetwork(genome)
-
-    def choose_move(self, inputs):
-        """inputs: (n_moves, N_ACTION + N_GLOBAL) -> index of the best-scoring move."""
-        return int(np.argmax(self.net.forward(inputs)[:, 0]))
-
-
-# ============================================================
-# AI container
+# The AI
 # ============================================================
 
 def _round_values(values):
@@ -97,21 +194,16 @@ def _round_values(values):
 
 
 class AI:
-    def __init__(self, genome_package, player_id=PLAYER_ID, rng=None, record_trace=False):
+    def __init__(self, genome, player_id=PLAYER_ID, record_trace=False):
         self.player_id = player_id
+        self.net = FeedForwardNetwork(genome)
         # When record_trace is on (main.py does this for the one game that gets replayed), every
         # decision is stored with the real network values, so the visualizer can show the brain
         # "thinking". It is off for normal training games.
         self.trace = [] if record_trace else None
-        self.overlord = OverlordAI(genome_package["overlord"], rng)
-        self.specialists = {
-            0: SpecialistAI(genome_package["explore"]),
-            1: SpecialistAI(genome_package["build"]),
-            2: SpecialistAI(genome_package["combat"]),
-        }
         self.metrics = GameMetrics()
-        self._seen_turn = None
-        self._finalized = False
+        self.tracker = None
+        self._finished = False
 
     # ---------- one turn ----------
     def take_turn(self, env):
@@ -120,195 +212,69 @@ class AI:
             return None
 
         obs = env.get_observation(pid)
+        if self.tracker is None:
+            self.tracker = FitnessTracker(pid, env)
+        stats = obs["stats"]
+        self.tracker.observe(env, stats["territory"], stats["total_army"])
+
         grid = helpers.parse_observation(obs)
-        sit = helpers.analyze(obs, grid, pid)
-
-        after = self._snapshot(env, obs, sit)
-        credited = self._new_eliminations(env)
-        if self.metrics.pending_record is not None:
-            process_record(self.metrics, self.metrics.pending_record, after, credited)
-            self.metrics.pending_record = None
-
         cand = helpers.candidate_moves(grid, pid)
         if cand is None:
+            self.metrics.passes += 1
             if self.trace is not None:
                 self.trace.append({"turn": env.turn, "pass": True})
             env.submit_action(pid, Action.pass_action())
             return None
 
-        strategy = self.overlord.choose_strategy(sit.global_vec)
-
+        sit = helpers.analyze(obs, grid, pid)
         feats = helpers.action_features(grid, cand, sit, pid)
         inputs = np.hstack([feats, np.broadcast_to(sit.global_vec, (feats.shape[0], sit.global_vec.size))])
-        k = self.specialists[strategy].choose_move(inputs)
+
+        scores = self.net.forward(inputs)[:, 0]
+        k = int(np.argmax(scores))
 
         sy, sx, dy, dx, half = cand
         action = Action(source=(int(sx[k]), int(sy[k])), destination=(int(dx[k]), int(dy[k])), half=bool(half[k]))
 
+        # what kind of move was it (for the behaviour stats and the visualizer; not used to decide anything)
+        if feats[k, _COL_ENEMY] > 0.5:
+            intent = 2
+        elif feats[k, _COL_MINE] > 0.5:
+            intent = 1
+        else:
+            intent = 0
+        self.metrics.intents[0 if env.turn <= EARLY_TURNS else 1][intent] += 1
+
         if self.trace is not None:
             self.trace.append({
                 "turn": env.turn,
-                "strategy": strategy,
-                "random": self.overlord.last_random,
-                "ov": _round_values(self.overlord.net.node_values(sit.global_vec)),
-                "sp": _round_values(self.specialists[strategy].net.node_values(inputs[k])),
+                "intent": intent,
+                "score": round(float(scores[k]), 4),
+                "n_moves": int(scores.size),
+                "v": _round_values(self.net.node_values(inputs[k])),
                 "move": [int(sx[k]), int(sy[k]), int(dx[k]), int(dy[k]), bool(half[k])],
             })
 
-        self.metrics.strategy_usage[strategy] += 1
-        self.metrics.strategy_history.append(strategy)
         env.submit_action(pid, action)
-
-        self.metrics.pending_record = TurnRecord(env.turn, strategy, after, sit.enemy_seen, sit.neutral_seen)
         return action
 
-    # ---------- bookkeeping ----------
-    def _snapshot(self, env, obs, sit):
-        """True-state numbers used ONLY for rewards (never fed to the networks)."""
-        stats = obs["stats"]
-        enemy_land = enemy_army = max_enemy_army = 0
-        for p in env.get_active_players():
-            if p == self.player_id:
-                continue
-            land, army, _ = env.get_stats(p)
-            enemy_land += land
-            enemy_army += army
-            max_enemy_army = max(max_enemy_army, army)
-        return {
-            "land": stats["territory"],
-            "army": stats["total_army"],
-            "castles": stats["castles"],
-            "frontline_army": sit.frontline_army,
-            "enemy_land": enemy_land,
-            "enemy_army": enemy_army,
-            "max_enemy_army": max_enemy_army,
-        }
-
-    def _new_eliminations(self, env):
-        """Eliminations THIS player caused since the last call (read from the engine's turn log)."""
-        result = getattr(env, "last_turn_result", None) or {}
-        turn = result.get("resolved_turn")
-        if turn is None or turn == self._seen_turn:
-            return 0
-        self._seen_turn = turn
-        n = sum(1 for e in result.get("eliminations", ()) if e.get("capturing_player") == self.player_id)
-        self.metrics.total_eliminations += n
-        return n
-
     # ---------- end of game ----------
-    def get_overlord_fitness(self, env):
-        if self._finalized:
-            return self.metrics.overlord_fitness
-        self._finalized = True
-
-        pid = self.player_id
-        m = self.metrics
-
-        # score the very last move too (it may have won the game)
-        if m.pending_record is not None:
-            obs = env.get_observation(pid)
-            grid = helpers.parse_observation(obs)
-            sit = helpers.analyze(obs, grid, pid)
-            process_record(m, m.pending_record, self._snapshot(env, obs, sit), self._new_eliminations(env))
-            m.pending_record = None
-
-        return finalize_overlord_fitness(env, m, pid)
+    def finish_game(self, env):
+        """Score the finished game. Returns the fitness (also kept in self.metrics)."""
+        if self._finished:
+            return self.metrics.fitness
+        self._finished = True
+        if self.tracker is None:
+            self.tracker = FitnessTracker(self.player_id, env)
+        return self.tracker.score(env, self.metrics)
 
     def print_fitness_breakdown(self):
         m = self.metrics
         print("\n========== FITNESS ==========")
-        print(f"Explore:  {m.explore_fitness:.2f}")
-        print(f"Build:    {m.build_fitness:.2f}")
-        print(f"Combat:   {m.combat_fitness:.2f}")
-        print(f"Overlord: {m.overlord_fitness:.2f}")
-        print(f"Strategy Usage: {m.strategy_usage}")
-        total = sum(m.strategy_usage.values())
-        if total > 0:
-            for sid, name in STRATEGY_NAMES.items():
-                print(f"{name.capitalize():8s}%: {100 * m.strategy_usage[sid] / total:.1f}")
+        for p in FITNESS_PARTS:
+            print(f"{p.capitalize():10s} {m.parts[p]:7.2f}   (max weight {FITNESS_WEIGHTS[p]:.0f})")
+        print(f"{'TOTAL':10s} {m.fitness:7.2f}")
+        for label, counts in zip(("Early", "Late"), m.intents):
+            total = sum(counts) or 1
+            print(f"{label:5s} moves: " + "  ".join(f"{n} {100 * c / total:.0f}%" for n, c in zip(INTENT_NAMES, counts)))
         print("=============================\n")
-
-
-# ============================================================
-# Fitness
-# ============================================================
-
-def process_record(metrics, rec, after, credited_eliminations):
-    """Reward the strategy that was chosen, based on what happened over the following turn."""
-    b = rec.before
-    land_delta = after["land"] - b["land"]
-    castle_delta = after["castles"] - b["castles"]
-    army_delta = after["army"] - b["army"]
-    frontline_delta = after["frontline_army"] - b["frontline_army"]
-    enemy_land_delta = b["enemy_land"] - after["enemy_land"]
-    sid = rec.strategy_id
-
-    if land_delta > 0:
-        metrics.overlord_fitness += 10
-
-    if sid == 0:                                   # explore
-        if rec.turn < 20:
-            metrics.overlord_fitness += 2
-        if rec.neutral_seen > 10:
-            metrics.overlord_fitness += 1
-        metrics.explore_fitness += land_delta * 250
-
-    elif sid == 1:                                 # build
-        reward = 0
-        if army_delta > 0:
-            reward += army_delta * 0.5
-        if frontline_delta > 0:
-            reward += frontline_delta
-        reward += castle_delta * 1000
-        metrics.build_fitness += reward
-
-    elif sid == 2:                                 # combat
-        if rec.enemy_seen:
-            metrics.overlord_fitness += 0.5
-        if b["max_enemy_army"] > b["army"]:
-            metrics.overlord_fitness -= 2
-        if b["max_enemy_army"] * 2 < b["army"]:
-            metrics.overlord_fitness += 5
-
-        reward = 0
-        if enemy_land_delta > 0:
-            reward += enemy_land_delta * 250
-        reward += credited_eliminations * 50000
-        metrics.overlord_fitness += credited_eliminations * 100
-        metrics.combat_fitness += reward
-
-
-def finalize_overlord_fitness(env, metrics, pid=PLAYER_ID):
-    used_strategies = sum(1 for turns in metrics.strategy_usage.values() if turns > 20)
-
-    bonus = used_strategies * 100
-    bonus += metrics.total_eliminations * 5000
-
-    territory, army, castles = env.get_stats(pid)
-    bonus += territory * 1.2
-    bonus += army * 0.1
-    bonus += castles * 1.5
-
-    total_turns = sum(metrics.strategy_usage.values())
-    if total_turns > 0:
-        entropy = 0.0
-        for turns in metrics.strategy_usage.values():
-            if turns == 0:
-                continue
-            p = turns / total_turns
-            entropy -= p * math.log(p)
-        bonus += entropy * 50                      # reward using more than one strategy
-
-    if env.winner == pid:
-        bonus += 25000
-    elif pid not in env.eliminated_players:
-        bonus += 1000
-
-    metrics.overlord_fitness = (metrics.overlord_fitness + bonus) / 10
-
-    # specialists are judged per turn they actually played
-    metrics.explore_fitness /= max(1, metrics.strategy_usage[0])
-    metrics.build_fitness /= max(1, metrics.strategy_usage[1])
-    metrics.combat_fitness /= max(1, metrics.strategy_usage[2])
-
-    return metrics.overlord_fitness

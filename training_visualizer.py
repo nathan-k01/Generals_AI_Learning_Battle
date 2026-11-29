@@ -2,8 +2,7 @@
 # visualizer.py        (run this in its own terminal, next to main.py)
 #
 #   TAB            switch between the TRAINING view and the NEAT LAB view
-#   1 2 3 4        NEAT lab: show the Overlord / Explore / Build / Combat brain
-#   B              NEAT lab: brains of the replayed team  <->  best Nathan ever
+#   B              NEAT lab: the network that played the board  <->  best Nathan ever
 #   SPACE          pause        LEFT / RIGHT  step a frame
 #   UP / DOWN      replay speed R restart this game    N jump to the newest game
 # ==========================================================================
@@ -40,23 +39,15 @@ PLAYER_COLORS = {
     2: (190, 100, 235),   # purple
 }
 
-# Nathan's four brains
-BRAIN_ORDER = ("overlord", "explore", "build", "combat")
-BRAIN_TITLES = {"overlord": "Overlord", "explore": "Explore", "build": "Build", "combat": "Combat"}
-BRAIN_SHORT = {"overlord": "Ovl", "explore": "Exp", "build": "Bld", "combat": "Cmb"}
-STRAT_NAMES = {0: "Explore", 1: "Build", 2: "Combat"}
-STRAT_COLORS = {
-    0: (64, 196, 214),    # teal
-    1: (236, 196, 64),    # gold
-    2: (240, 110, 190),   # pink
+# What each of Nathan's moves was FOR. This is worked out afterwards from where the move landed; the
+# network never sees it and nothing rewards a particular kind of move.
+INTENT_NAMES = {0: "Expand", 1: "Reposition", 2: "Attack"}
+INTENT_COLORS = {
+    0: (64, 196, 214),    # teal   - onto unowned / unexplored land
+    1: (236, 196, 64),    # gold   - shuffling troops inside my own land
+    2: (240, 110, 190),   # pink   - onto an enemy tile
 }
-BRAIN_COLORS = {
-    "overlord": (235, 235, 245),
-    "explore": STRAT_COLORS[0],
-    "build": STRAT_COLORS[1],
-    "combat": STRAT_COLORS[2],
-}
-BRAIN_STRATEGY = {"explore": 0, "build": 1, "combat": 2}
+NATHAN_COLOR = (235, 235, 245)
 
 POS_COLOR = (110, 175, 255)   # positive connection weight
 NEG_COLOR = (255, 150, 50)    # negative connection weight
@@ -130,10 +121,9 @@ S = SimpleNamespace(
     finished_at=None,
     # NEAT lab
     view="training",            # "training" | "neat"
-    brain="overlord",           # which brain the lab shows
-    brain_source="replay",      # "replay" (team that played the board) | "champion" (best ever)
-    trace_by_turn={},           # turn -> what Nathan's networks did on that turn (replayed game)
-    timeline=None,              # (bright surface, dim surface) strategy strip under the board
+    brain_source="replay",      # "replay" (the network that played the board) | "champion" (best ever)
+    trace_by_turn={},           # turn -> what Nathan's network did on that turn (replayed game)
+    timeline=None,              # (bright surface, dim surface) move-intent strip under the board
     layouts={},                 # cached network layouts
     charts={},                  # cached species charts
     hit=[],                     # clickable rectangles, rebuilt every frame
@@ -207,19 +197,24 @@ def resolve_kal_best(packet):
     return best
 
 
+def brain_block(packet):
+    """The packet's description of Nathan's network ({} for packets from the old four-brain Nathan)."""
+    return (packet or {}).get("nathan_brain") or {}
+
+
 def build_timeline(packet):
-    """Strategy strip: one coloured slice per replay frame (which brain the overlord picked)."""
+    """Intent strip: one coloured slice per replay frame (was Nathan's move an expansion, a shuffle or an attack?)."""
     history = packet["history"]
     n = max(len(history), 1)
-    trace = (packet.get("nathan_brains") or {}).get("replay_trace") or []
+    trace = brain_block(packet).get("replay_trace") or []
     by_turn = {e["turn"]: e for e in trace}
 
     bright = pygame.Surface((BOARD_SIZE, TIMELINE_H))
     faded = pygame.Surface((BOARD_SIZE, TIMELINE_H))
     for f, state in enumerate(history):
         entry = by_turn.get(state.get("turn"))
-        if entry is not None and "strategy" in entry:
-            color = STRAT_COLORS[entry["strategy"]]
+        if entry is not None and "intent" in entry:
+            color = INTENT_COLORS[entry["intent"]]
         elif by_turn:
             color = NO_DATA                      # a pass, or Nathan is out
         else:
@@ -311,7 +306,7 @@ def advance_playback(dt_ms):
 
 
 def current_entry(state):
-    """What Nathan's brains did on the turn shown on the board (None if unknown)."""
+    """What Nathan's network did on the turn shown on the board (None if unknown)."""
     if state is None:
         return None
     return S.trace_by_turn.get(state.get("turn"))
@@ -386,12 +381,12 @@ def draw_crown(rect):
 
 
 def draw_move_arrow(entry, cell, off_x, off_y):
-    """Arrow for the move Nathan's brains are about to play, in the colour of the strategy that chose it."""
+    """Arrow for the move Nathan's network is about to play, coloured by what the move is for (expand / reposition / attack)."""
     if not entry or "move" not in entry:
         return
 
     sx, sy, dx, dy, half = entry["move"]
-    color = STRAT_COLORS.get(entry.get("strategy"), WHITE)
+    color = INTENT_COLORS.get(entry.get("intent"), WHITE)
 
     def center(cx, cy):
         return (off_x + cx * cell + cell // 2, off_y + cy * cell + cell // 2)
@@ -478,7 +473,7 @@ def draw_replay_bar(state):
     n = len(history)
     status = "PAUSED" if S.paused else f"{SPEEDS[S.speed_idx]} fps"
 
-    # strategy timeline (which brain the overlord picked, turn by turn) with a play head
+    # intent timeline (was each of Nathan's moves an expansion, a shuffle or an attack?) with a play head
     bar_y = BOARD_Y + BOARD_SIZE + 8
     done = int(BOARD_SIZE * (S.frame + 1) / max(n, 1))
     if S.timeline is not None:
@@ -497,12 +492,12 @@ def draw_replay_bar(state):
     # legend for the strip, right aligned
     lx = BOARD_X + BOARD_SIZE
     for sid in (2, 1, 0):
-        name = STRAT_NAMES[sid]
+        name = INTENT_NAMES[sid]
         w = BODY.size(name)[0]
         lx -= w
         draw_text(name, BODY, TEXT, (lx, bar_y + 20))
         lx -= 16
-        pygame.draw.rect(screen, STRAT_COLORS[sid], (lx, bar_y + 23, 11, 11))
+        pygame.draw.rect(screen, INTENT_COLORS[sid], (lx, bar_y + 23, 11, 11))
         lx -= 14
 
     draw_text(
@@ -619,14 +614,14 @@ def draw_nathan_best_box(x, y, w, h, bn):
     lines = [
         f"Generation: {bn.get('generation', '?')}",
         f"Fitness   : {fit_txt}",
-        f"Explore   : {fmt_num(bn.get('explore', 0))}",
-        f"Build     : {fmt_num(bn.get('build', 0))}",
-        f"Combat    : {fmt_num(bn.get('combat', 0))}",
     ]
+    parts = bn.get("parts")
+    if parts:
+        lines.append(" ".join(f"{PART_SHORT[p]} {parts.get(p, 0):.1f}" for p in PART_ORDER[:3]))
+        lines.append(" ".join(f"{PART_SHORT[p]} {parts.get(p, 0):.1f}" for p in PART_ORDER[3:]))
     cx = bn.get("complexity")
-    if cx:
-        hidden = " ".join(f"{BRAIN_SHORT[p]}{cx[p][0]}" for p in BRAIN_ORDER if p in cx)
-        lines.append((f"Hid: {hidden}", MUTED))
+    if isinstance(cx, (list, tuple)) and len(cx) == 2:
+        lines.append((f"Network: {cx[0]} hidden, {cx[1]} conns", MUTED))
     draw_panel(x, y, w, h, "BEST NATHAN EVER", lines, color, color)
 
 
@@ -635,6 +630,16 @@ def draw_nathan_best_box(x, y, w, h, bn):
 # ==========================================================
 def series_from_history(history, key, label, color, width=3):
     pts = [(h["generation"], h[key]) for h in history if h.get(key) is not None]
+    return {"label": label, "color": color, "width": width, "points": pts}
+
+
+def smoothed_series(history, key, label, color, window=5, width=2):
+    """Running average over the last `window` generations (every generation is played on its own map, so the raw average jumps around)."""
+    vals = [(h["generation"], h[key]) for h in history if h.get(key) is not None]
+    pts = []
+    for i, (g, _) in enumerate(vals):
+        chunk = [v for _, v in vals[max(0, i - window + 1): i + 1]]
+        pts.append((g, sum(chunk) / len(chunk)))
     return {"label": label, "color": color, "width": width, "points": pts}
 
 
@@ -671,7 +676,7 @@ def draw_line_graph(x, y, w, h, title, series, y_min=None, y_max=None, pct_axis=
     all_pts = [p for s in series for p in s["points"]]
     gens = sorted({p[0] for p in all_pts})
     if len(gens) < 2:
-        draw_text("Waiting for more generations...", BODY, MUTED,
+        draw_text("Waiting for data...", BODY, MUTED,
                   ((left + right) // 2, (top + bottom) // 2), "center")
         return
 
@@ -716,33 +721,61 @@ def draw_line_graph(x, y, w, h, title, series, y_min=None, y_max=None, pct_axis=
 # ==========================================================
 # NEAT lab
 # ==========================================================
-def pick_brains():
-    """
-    Which brains to draw. Returns (brains, labels, source_text, cache_key, live) where `live` says
-    whether they are the ones that played the game on the board (so the recorded values apply).
-    """
-    replay_nb = (S.replay or {}).get("nathan_brains") or {}
-    newest_nb = (S.stats or {}).get("nathan_brains") or {}
-    labels = replay_nb.get("labels") or newest_nb.get("labels")
+# The six parts of Nathan's fitness (see AIs/NathanAI/AI.py), in the order they are shown.
+PART_ORDER = ("expansion", "dominance", "conquest", "kills", "victory", "survival")
+PART_LABELS = {
+    "expansion": "Early land",
+    "dominance": "Board share",
+    "conquest": "Land taken",
+    "kills": "Kills",
+    "victory": "Victory",
+    "survival": "Survival",
+}
+PART_SHORT = {"expansion": "Exp", "dominance": "Dom", "conquest": "Con", "kills": "Kil", "victory": "Win", "survival": "Sur"}
+PART_COLORS = {
+    "expansion": INTENT_COLORS[0],     # teal
+    "dominance": (110, 175, 255),      # blue
+    "conquest": INTENT_COLORS[2],      # pink
+    "kills": (255, 150, 50),           # orange
+    "victory": (255, 215, 0),          # gold
+    "survival": (170, 170, 210),       # lavender
+}
+BAR_SCALE = 50.0      # every fitness bar uses the same axis: 0..50 points
 
-    champion = newest_nb.get("champion")
-    replay_team = replay_nb.get("replay")
+
+def pick_brain():
+    """
+    Which network to draw: None, or a namespace with genome, labels, caption, key, live (is it the
+    network that played the game on the board?), parts, intents, raw.
+    """
+    replay_nb = brain_block(S.replay)
+    newest_nb = brain_block(S.stats)
+    labels = replay_nb.get("labels") or newest_nb.get("labels") or {}
+    bn = (S.stats or {}).get("best_nathan") or {}
+
+    champion = None
+    if newest_nb.get("champion"):
+        champion = SimpleNamespace(
+            genome=newest_nb["champion"], labels=labels, live=False,
+            caption=f"best ever - gen {bn.get('generation', '?')}, fitness {fmt_num(bn.get('fitness', 0))}",
+            key=("champion", bn.get("generation"), bn.get("fitness")),
+            parts=bn.get("parts"), intents=bn.get("intents"), raw=bn.get("raw"),
+        )
+
+    replay = None
+    if replay_nb.get("replay"):
+        rm = replay_nb.get("replay_metrics") or {}
+        gen = S.replay["generation"]
+        replay = SimpleNamespace(
+            genome=replay_nb["replay"], labels=labels, live=True,
+            caption=f"network that played this replay (gen {gen})",
+            key=("replay", gen),
+            parts=rm.get("parts"), intents=rm.get("intents"), raw=rm.get("raw"),
+        )
 
     if S.brain_source == "champion" and champion:
-        bn = S.stats.get("best_nathan", {})
-        text = f"best ever - gen {bn.get('generation', '?')}, fitness {fmt_num(bn.get('fitness', 0))}"
-        return champion, labels, text, ("champion", bn.get("generation"), bn.get("fitness")), False
-
-    if replay_team:
-        gen = S.replay["generation"]
-        return replay_team, labels, f"team that played this replay (gen {gen})", ("replay", gen), True
-
-    if champion:
-        bn = S.stats.get("best_nathan", {})
-        text = f"best ever - gen {bn.get('generation', '?')}, fitness {fmt_num(bn.get('fitness', 0))}"
-        return champion, labels, text, ("champion", bn.get("generation"), bn.get("fitness")), False
-
-    return None, labels, "", None, False
+        return champion
+    return replay or champion
 
 
 def build_layout(genome, box):
@@ -848,26 +881,25 @@ ACT_ABBR = {"tanh": "tanh", "sigmoid": "sig", "relu": "relu", "gauss": "gauss", 
 
 
 def draw_brain(x, y, w, h):
-    brains, labels, source_text, cache_key, live = pick_brains()
+    brain = pick_brain()
 
     pygame.draw.rect(screen, PANEL_DARK, (x, y, w, h), border_radius=6)
     pygame.draw.rect(screen, BORDER, (x, y, w, h), 2, border_radius=6)
 
-    part = S.brain
-    color = BRAIN_COLORS[part]
+    color = NATHAN_COLOR
 
-    if not brains or part not in brains:
-        draw_text(f"{BRAIN_TITLES[part].upper()} BRAIN", TITLE_FONT, color, (x + 10, y + 8))
-        draw_text("Waiting for brain data from main.py (run the new main.py).", BODY, MUTED,
+    if brain is None:
+        draw_text("NATHAN'S NETWORK", TITLE_FONT, color, (x + 10, y + 8))
+        draw_text("Waiting for network data from main.py (run the new main.py).", BODY, MUTED,
                   (x + w // 2, y + h // 2), "center")
         return
 
-    genome = brains[part]
-    label_in = (labels or {}).get(part, {}).get("inputs") or [f"in {i}" for i in range(genome["n_in"])]
-    label_out = (labels or {}).get(part, {}).get("outputs") or [f"out {i}" for i in range(genome["n_out"])]
+    genome = brain.genome
+    label_in = brain.labels.get("inputs") or [f"in {i}" for i in range(genome["n_in"])]
+    label_out = brain.labels.get("outputs") or [f"out {i}" for i in range(genome["n_out"])]
 
     box = (x + 222, y + 68, x + w - 168, y + h - 26)
-    ckey = (cache_key, part, genome["n_in"], len(genome["conns"]))
+    ckey = (brain.key, genome["n_in"], len(genome["conns"]))
     layout = S.layouts.get(ckey)
     if layout is None:
         layout = S.layouts[ckey] = build_layout(genome, box)
@@ -877,44 +909,37 @@ def draw_brain(x, y, w, h):
     if S.replay is not None:
         history = S.replay["history"]
         state = history[max(0, min(S.frame, len(history) - 1))]
-    entry = current_entry(state) if live else None
+    entry = current_entry(state) if brain.live else None
 
     values = None
-    chosen = None
+    intent = None
     note = ""
-    if entry is not None and "strategy" in entry:
-        chosen = entry["strategy"]
-        if part == "overlord":
-            values = entry["ov"]
-        elif BRAIN_STRATEGY[part] == chosen:
-            values = entry["sp"]
-        else:
-            note = f"not used this turn (overlord picked {STRAT_NAMES[chosen]})"
+    if entry is not None and "intent" in entry:
+        values = entry["v"]
+        intent = entry["intent"]
     elif entry is not None and entry.get("pass"):
         note = "no legal move this turn"
-    elif live and S.trace_by_turn:
+    elif brain.live and S.trace_by_turn:
         note = "Nathan is out of the game"
 
     # ---- header ----
-    draw_text(f"{BRAIN_TITLES[part].upper()} BRAIN", TITLE_FONT, color, (x + 10, y + 8))
-    draw_text(source_text, BODY, MUTED, (x + w - 10, y + 10), "topright")
+    draw_text("NATHAN'S NETWORK", TITLE_FONT, color, (x + 10, y + 8))
+    draw_text(brain.caption, BODY, MUTED, (x + w - 10, y + 10), "topright")
     draw_text(
         f"{layout['n_hidden']} hidden nodes   {layout['n_enabled']} connections on "
-        f"({layout['n_genes']} genes)   {layout['n_in']} inputs -> {layout['n_out']} outputs",
+        f"({layout['n_genes']} genes)   {layout['n_in']} inputs -> {layout['n_out']} output",
         BODY, TEXT, (x + 10, y + 29),
     )
 
     if values is not None:
-        if part == "overlord":
-            info = f"turn {state['turn']}: picked {STRAT_NAMES[chosen]}"
-            if entry.get("random"):
-                info += "  (random 20% override)"
-        else:
-            sx, sy, dx, dy, half = entry["move"]
-            info = f"turn {state['turn']}: played ({sx},{sy}) -> ({dx},{dy})" + ("  half" if half else "")
-        draw_text(info, BODY, STRAT_COLORS.get(chosen, WHITE), (x + 10, y + 46))
+        sx, sy, dx, dy, half = entry["move"]
+        info = (f"turn {state['turn']}: {INTENT_NAMES[intent]} ({sx},{sy}) -> ({dx},{dy})" + ("  half" if half else "")
+                + f"   score {entry['score']:+.2f}, the best of {entry['n_moves']} legal moves")
+        draw_text(info, BODY, INTENT_COLORS[intent], (x + 10, y + 46))
     elif note:
         draw_text(note, BODY, MUTED, (x + 10, y + 46))
+    else:
+        draw_text("every legal move gets a score; Nathan plays the highest", BODY, MUTED, (x + 10, y + 46))
 
     pos = layout["pos"]
     label_font = TINY if layout["n_in"] <= 26 else get_font(11)       # 37 inputs need a smaller font
@@ -975,24 +1000,18 @@ def draw_brain(x, y, w, h):
 
     for o in range(layout["n_out"]):
         px, py = pos[o]
-        if part == "overlord":
-            ring = STRAT_COLORS.get(o, WHITE)
-            is_chosen = values is not None and o == chosen
-            fill = lerp(NODE_OFF, ring, 0.95 if is_chosen else (0.18 if values is not None else 0.45))
-        else:
-            ring = color
-            is_chosen = values is not None
-            fill = lerp(NODE_OFF, ring, 0.9 if is_chosen else 0.4)
+        live_now = values is not None
+        ring = INTENT_COLORS[intent] if live_now else color
+        fill = lerp(NODE_OFF, ring, 0.9 if live_now else 0.45)
         pygame.draw.circle(screen, fill, (px, py), 12)
-        pygame.draw.circle(screen, ring, (px, py), 12, 3 if is_chosen else 2)
+        pygame.draw.circle(screen, ring, (px, py), 12, 3 if live_now else 2)
 
         name = label_out[o] if o < len(label_out) else f"out {o}"
-        if values is not None and o in values:
+        if live_now and o in values:
             name = f"{name} {values[o]:+.2f}"
-        draw_text(name, TINY, WHITE if is_chosen or values is None else MUTED, (px + 18, py - 6))
-        if part == "overlord" and is_chosen:
-            tag = "<- random pick" if entry.get("random") else "<- picked"
-            draw_text(tag, TINY, ring, (px + 18, py + 7))
+        draw_text(name, TINY, WHITE if live_now else MUTED, (px + 18, py - 6))
+        if live_now:
+            draw_text(f"= {INTENT_NAMES[intent].lower()} move", TINY, ring, (px + 18, py + 7))
 
     # ---- legend ----
     ly = y + h - 20
@@ -1005,88 +1024,104 @@ def draw_brain(x, y, w, h):
     draw_text(tip, TINY, MUTED, (x + w - 12, ly), "topright")
 
 
-def draw_brain_tabs(x, y):
-    """Four brain tabs + the source switch, returns nothing (registers clickable areas)."""
-    entry = current_entry(S.replay["history"][max(0, min(S.frame, len(S.replay["history"]) - 1))]) \
-        if S.replay is not None else None
-    _, _, _, _, live = pick_brains()
-    active_strategy = entry.get("strategy") if (entry and live) else None
-
-    tab_w, tab_h, gap = 152, 36, 6
-    for i, part in enumerate(BRAIN_ORDER):
-        tx = x + i * (tab_w + gap)
-        selected = S.brain == part
-        color = BRAIN_COLORS[part]
-        pygame.draw.rect(screen, PANEL if selected else PANEL_DARK, (tx, y, tab_w, tab_h), border_radius=6)
-        pygame.draw.rect(screen, color if selected else dim(color, 0.5), (tx, y, tab_w, tab_h),
-                         3 if selected else 1, border_radius=6)
-        draw_text(f"{i + 1}  {BRAIN_TITLES[part]}", TITLE_FONT, color if selected else TEXT, (tx + 12, y + 8))
-
-        working = (part == "overlord" and entry is not None and live) or \
-                  (part != "overlord" and BRAIN_STRATEGY[part] == active_strategy)
-        if working:                                   # bright bar = this brain is making the move shown
-            pygame.draw.rect(screen, color, (tx + 8, y + tab_h - 7, tab_w - 16, 4), border_radius=2)
-        add_button((tx, y, tab_w, tab_h), ("brain", part))
-
-    # source switch
-    sx = x + 4 * (tab_w + gap)
-    sw = RIGHT_EDGE - sx
-    pygame.draw.rect(screen, PANEL, (sx, y, sw, tab_h), border_radius=6)
-    pygame.draw.rect(screen, BORDER, (sx, y, sw, tab_h), 1, border_radius=6)
-    label = "B  replay team" if S.brain_source == "replay" else "B  best ever"
-    draw_text(label, BODY, WHITE, (sx + sw // 2, y + tab_h // 2), "center")
-    add_button((sx, y, sw, tab_h), ("source", None))
+def draw_source_bar(x, y):
+    """Which network to show: the one that played this replay, or the best Nathan ever (B)."""
+    h, seg = 32, 330
+    for i, (key, label) in enumerate((("replay", "Network that played this replay"), ("champion", "Best Nathan ever"))):
+        rx = x + i * (seg + 6)
+        selected = S.brain_source == key
+        pygame.draw.rect(screen, PANEL if selected else PANEL_DARK, (rx, y, seg, h), border_radius=6)
+        pygame.draw.rect(screen, NATHAN_COLOR if selected else BORDER, (rx, y, seg, h), 2 if selected else 1, border_radius=6)
+        draw_text(label, BODY, WHITE if selected else MUTED, (rx + seg // 2, y + h // 2), "center")
+        add_button((rx, y, seg, h), ("source", key))
+    draw_text("B switches", TINY, MUTED, (x + 2 * (seg + 6) + 6, y + h // 2), "midleft")
 
 
-def neat_rows(packet):
-    return (packet or {}).get("neat") or {}
-
-
-def draw_neat_table(x, y, w, h):
+def draw_fitness_panel(x, y, w, h, brain):
+    """Points each part of the fitness gave to the network on display (white tick = population average)."""
     pygame.draw.rect(screen, PANEL, (x, y, w, h), border_radius=6)
     pygame.draw.rect(screen, BORDER, (x, y, w, h), 2, border_radius=6)
-    draw_text("NEAT POPULATIONS", TITLE_FONT, WHITE, (x + 10, y + 4))
-    draw_text("(the population that plays the next generation)", TINY, MUTED, (x + 190, y + 9))
+    draw_text("FITNESS BREAKDOWN", TITLE_FONT, WHITE, (x + 10, y + 5))
 
-    cols = [("Brain", 12, "topleft"), ("Species", 170, "topright"), ("Thresh", 260, "topright"),
-            ("Hidden avg/max", 410, "topright"), ("Conns avg/max", 580, "topright"),
-            ("Shown hid/conn", w - 14, "topright")]
-    for name, cx, anchor in cols:
-        draw_text(name, TINY, MUTED, (x + cx, y + 27), anchor)
+    parts = brain.parts if brain is not None else None
+    if not parts:
+        draw_text("(no data yet)", BODY, MUTED, (x + 10, y + 36))
+        return
 
-    neat = neat_rows(S.stats)
-    cx_best = ((S.stats or {}).get("best_nathan") or {}).get("complexity") or {}
-    brains, _, _, _, _ = pick_brains()
+    spec = S.stats.get("fitness_spec") or {}
+    weights = spec.get("weights") or {}
+    avg = (S.stats.get("nathan") or {}).get("avg_parts") or {}
 
-    yy = y + 42
-    for part in BRAIN_ORDER:
-        s = neat.get(part)
-        color = BRAIN_COLORS[part]
-        pygame.draw.rect(screen, color, (x + 12, yy + 3, 10, 10))
-        draw_text(BRAIN_TITLES[part], BODY, color, (x + 28, yy))
-        if s:
-            draw_text(str(s["species"]), BODY, TEXT, (x + 170, yy), "topright")
-            draw_text(f"{s['threshold']:.1f}", BODY, TEXT, (x + 260, yy), "topright")
-            draw_text(f"{s['avg_hidden']:.1f} / {s['max_hidden']}", BODY, TEXT, (x + 410, yy), "topright")
-            draw_text(f"{s['avg_connections']:.0f} / {s['max_connections']}", BODY, TEXT, (x + 580, yy), "topright")
-        else:
-            draw_text("-", BODY, MUTED, (x + 170, yy), "topright")
-        if brains and part in brains:
-            g = brains[part]
-            hid = sum(1 for n in g["nodes"] if n >= g["n_out"])
-            on = sum(1 for c in g["conns"] if c[3])
-            draw_text(f"{hid} / {on}", BODY, TEXT, (x + w - 14, yy), "topright")
-        yy += 17
+    bx0, bx1 = x + 112, x + w - 58
+    yy = y + 30
+    for p in PART_ORDER:
+        v = parts.get(p, 0.0)
+        draw_text(PART_LABELS[p], BODY, TEXT, (x + 10, yy))
+        pygame.draw.rect(screen, PANEL_DARK, (bx0, yy + 2, bx1 - bx0, 14))
+        fill_w = int((bx1 - bx0) * max(0.0, min(1.0, v / BAR_SCALE)))
+        if fill_w > 0:
+            pygame.draw.rect(screen, PART_COLORS[p], (bx0, yy + 2, fill_w, 14))
+        pygame.draw.rect(screen, BORDER, (bx0, yy + 2, bx1 - bx0, 14), 1)
+        if p in avg:
+            tx = bx0 + int((bx1 - bx0) * max(0.0, min(1.0, avg[p] / BAR_SCALE)))
+            pygame.draw.rect(screen, WHITE, (tx - 1, yy, 3, 18))
+        draw_text(f"{v:5.1f}", BODY, WHITE, (x + w - 10, yy), "topright")
+        yy += 19
+
+    total = sum(parts.get(p, 0.0) for p in PART_ORDER)
+    draw_text(f"Total {total:.1f}", MID, WHITE, (x + 10, yy + 3))
+    draw_text("| = population average", TINY, MUTED, (x + w - 10, yy + 7), "topright")
 
 
-def get_species_chart(part, w, h):
+def draw_intent_panel(x, y, w, h, brain):
+    """How Nathan's moves split into expanding / shuffling / attacking, in the early game and after it."""
+    pygame.draw.rect(screen, PANEL, (x, y, w, h), border_radius=6)
+    pygame.draw.rect(screen, BORDER, (x, y, w, h), 2, border_radius=6)
+    draw_text("WHAT MOVES WERE FOR", TITLE_FONT, WHITE, (x + 10, y + 5))
+
+    intents = brain.intents if brain is not None else None
+    if not intents:
+        draw_text("(no data yet)", BODY, MUTED, (x + 10, y + 36))
+        return
+
+    early = (S.stats.get("fitness_spec") or {}).get("early_turns", 100)
+    rows = ((f"Turns 1-{early}", intents[0]), (f"Turns {early + 1}+", intents[1]))
+
+    yy = y + 32
+    bar_w = w - 20
+    for label, counts in rows:
+        total = sum(counts)
+        draw_text(label, BODY, TEXT, (x + 10, yy))
+        draw_text(f"{total} moves", BODY, MUTED, (x + w - 10, yy), "topright")
+        by = yy + 20
+        pygame.draw.rect(screen, PANEL_DARK, (x + 10, by, bar_w, 22))
+        if total > 0:
+            cx = x + 10
+            for i, n in enumerate(counts):
+                seg = int(round(bar_w * n / total)) if i < 2 else (x + 10 + bar_w - cx)
+                if seg > 0:
+                    pygame.draw.rect(screen, INTENT_COLORS[i], (cx, by, seg, 22))
+                    if n / total >= 0.14:
+                        draw_text(f"{100 * n / total:.0f}%", BODY, BLACK, (cx + seg // 2, by + 11), "center")
+                    cx += seg
+        pygame.draw.rect(screen, BORDER, (x + 10, by, bar_w, 22), 1)
+        yy += 54
+
+    lx = x + 12
+    for i in (0, 1, 2):
+        pygame.draw.rect(screen, INTENT_COLORS[i], (lx, y + h - 20, 11, 11))
+        draw_text(INTENT_NAMES[i], TINY, TEXT, (lx + 16, y + h - 21))
+        lx += 16 + TINY.size(INTENT_NAMES[i])[0] + 16
+
+
+def get_species_chart(w, h):
     """Stacked columns: one colour per species, one column per generation (cached)."""
-    hist = [(e["generation"], e.get(f"neat_{part}_sizes")) for e in (S.stats or {}).get("generation_history", [])]
+    hist = [(e["generation"], e.get("neat_sizes")) for e in (S.stats or {}).get("generation_history", [])]
     hist = [(g, s) for g, s in hist if s]
     if not hist:
         return None, 0
 
-    key = (part, len(hist), hist[-1][0], w, h)
+    key = (len(hist), hist[-1][0], w, h)
     cached = S.charts.get(key)
     if cached is not None:
         return cached, len(hist[-1][1])
@@ -1115,22 +1150,21 @@ def get_species_chart(part, w, h):
 
 
 def draw_species_chart(x, y, w, h):
-    part = S.brain
     pygame.draw.rect(screen, PANEL_DARK, (x, y, w, h), border_radius=6)
     pygame.draw.rect(screen, BORDER, (x, y, w, h), 2, border_radius=6)
-    draw_text(f"Species over time: {BRAIN_TITLES[part]}", TITLE_FONT, BRAIN_COLORS[part], (x + 10, y + 5))
+    draw_text("Species over time", TITLE_FONT, WHITE, (x + 10, y + 5))
 
     left, top, right, bottom = x + 14, y + 52, x + w - 14, y + h - 22
-    surf, now = get_species_chart(part, right - left, bottom - top)
+    surf, now = get_species_chart(right - left, bottom - top)
     if surf is None:
-        draw_text("Waiting for more generations...", BODY, MUTED, ((left + right) // 2, (top + bottom) // 2), "center")
+        draw_text("Waiting for data...", BODY, MUTED, ((left + right) // 2, (top + bottom) // 2), "center")
         return
 
-    draw_text(f"{now} species now (one colour per species)", TINY, MUTED, (x + 12, y + 30))
+    draw_text(f"{now} species now (one colour each)", TINY, MUTED, (x + 12, y + 30))
     screen.blit(surf, (left, top))
     pygame.draw.rect(screen, BORDER, (left, top, right - left, bottom - top), 1)
 
-    gens = [e["generation"] for e in S.stats.get("generation_history", []) if e.get(f"neat_{part}_sizes")]
+    gens = [e["generation"] for e in S.stats.get("generation_history", []) if e.get("neat_sizes")]
     shown = gens[-max(1, (right - left) // 3):]
     draw_text(f"Gen {shown[0]}", TINY, MUTED, (left, bottom + 4))
     draw_text(f"Gen {shown[-1]}", TINY, MUTED, (right, bottom + 4), "topright")
@@ -1139,23 +1173,36 @@ def draw_species_chart(x, y, w, h):
 def draw_neat_view():
     packet = S.stats
     gen_hist = packet.get("generation_history", [])
+    brain = pick_brain()
+    nc = PLAYER_COLORS[0]
 
-    draw_brain_tabs(RX, 48)
+    draw_source_bar(RX, 48)
 
-    draw_brain(RX, 92, RIGHT_EDGE - RX, 590)
+    draw_brain(RX, 86, RIGHT_EDGE - RX, 566)
 
-    gw = (RIGHT_EDGE - RX - 12) // 2
-    gx1, gx2 = RX, RX + gw + 12
-    gy = 690
-    gh = 176
-
-    draw_line_graph(gx1, gy, gw, gh, "Hidden nodes (avg per brain)", [
-        series_from_history(gen_hist, f"neat_{p}_avg_hidden", BRAIN_SHORT[p], BRAIN_COLORS[p], 3)
-        for p in BRAIN_ORDER
+    # growth of the population
+    gy, gh = 658, 156
+    draw_line_graph(COLS[0], gy, COL_W, gh, "Hidden nodes", [
+        series_from_history(gen_hist, "neat_avg_hidden", "Avg", nc, 3),
+        series_from_history(gen_hist, "neat_max_hidden", "Max", dim(nc, 0.55), 2),
     ], y_min=0, fmt=lambda v: f"{v:.1f}")
-    draw_species_chart(gx2, gy, gw, gh)
+    draw_line_graph(COLS[1], gy, COL_W, gh, "Connections", [
+        series_from_history(gen_hist, "neat_avg_conns", "Avg", nc, 3),
+        series_from_history(gen_hist, "neat_max_conns", "Max", dim(nc, 0.55), 2),
+    ], fmt=lambda v: f"{v:.0f}")
+    draw_species_chart(COLS[2], gy, COL_W, gh)
 
-    draw_neat_table(RX, 874, RIGHT_EDGE - RX, 116)
+    # how the fitness shows up in the play
+    by, bh = 820, 170
+    fw, iw = 300, 262
+    draw_fitness_panel(RX, by, fw, bh, brain)
+    draw_intent_panel(RX + fw + 8, by, iw, bh, brain)
+    gx = RX + fw + iw + 16
+    draw_line_graph(gx, by, RIGHT_EDGE - gx, bh, "Move mix over time", [
+        series_from_history(gen_hist, "nathan_move_early_expand", "Early expand", INTENT_COLORS[0], 3),
+        series_from_history(gen_hist, "nathan_move_late_attack", "Late attack", INTENT_COLORS[2], 3),
+        series_from_history(gen_hist, "nathan_move_early_attack", "Early attack", dim(INTENT_COLORS[2], 0.55), 2),
+    ], y_min=0, y_max=1, pct_axis=True)
 
 
 # ==========================================================
@@ -1172,6 +1219,23 @@ def draw_view_switch():
         draw_text(name, BODY, WHITE if selected else MUTED, (x + w // 2, 27), "center")
         add_button((x, 12, w, 30), ("view", key))
     draw_text("TAB", TINY, MUTED, (x1 - 8, 27), "midright")
+
+
+def neat_rows(packet):
+    """The population's NEAT numbers ({} if the packet has none, or is from the old four-brain Nathan)."""
+    neat = (packet or {}).get("neat") or {}
+    return neat if "species" in neat else {}
+
+
+def nathan_part_lines(nathan):
+    """Two muted lines: the points each fitness part gave this generation's best game."""
+    parts = nathan.get("parts")
+    if not parts:
+        return []
+    return [
+        (" ".join(f"{PART_SHORT[p]} {parts.get(p, 0):.1f}" for p in PART_ORDER[:3]), MUTED),
+        (" ".join(f"{PART_SHORT[p]} {parts.get(p, 0):.1f}" for p in PART_ORDER[3:]), MUTED),
+    ]
 
 
 def draw_training_view():
@@ -1193,9 +1257,8 @@ def draw_training_view():
         f"Draws      : {pct(packet.get('draw_rate', 0))}",
         f"Replaying  : gen {replay_gen}",
     ]
-    if neat:
-        species = "/".join(str(neat[p]["species"]) for p in BRAIN_ORDER if p in neat)
-        generation_lines.append((f"Species    : {species}", MUTED))
+    if neat.get("species") is not None:
+        generation_lines.append((f"Species    : {neat['species']}", MUTED))
     draw_panel(COLS[0], 48, COL_W, 160, "GENERATION", generation_lines)
 
     live_w = RIGHT_EDGE - COLS[1]
@@ -1209,9 +1272,7 @@ def draw_training_view():
         f"Fit best  : {fmt_num(nathan.get('best_fitness', 0))}",
         f"Fit avg   : {fmt_num(nathan.get('avg_fitness', 0))}",
         f"Fit worst : {fmt_num(nathan.get('worst_fitness', 0))}",
-        (f"Top Exp {fmt_num(nathan.get('explore', 0))} Bld {fmt_num(nathan.get('build', 0))}", MUTED),
-        (f"Top Cmb {fmt_num(nathan.get('combat', 0))} Ovl {fmt_num(nathan.get('overlord', 0))}", MUTED),
-    ])
+    ] + nathan_part_lines(nathan))
 
     ai_panel(COLS[1], 218, COL_W, 200, "KAL AI", 1, kal, [
         f"Fit best  : {fmt_num(kal.get('best_fitness', 0))}",
@@ -1237,6 +1298,7 @@ def draw_training_view():
     draw_line_graph(gx1, gy1, gw, gh, "Nathan fitness (own scale)", [
         series_from_history(gen_hist, "nathan_best_fitness", "Best", nc, 3),
         series_from_history(gen_hist, "nathan_avg_fitness", "Avg", dim(nc, 0.65), 2),
+        smoothed_series(gen_hist, "nathan_avg_fitness", "Avg(5)", (190, 215, 255), 5, 3),
     ])
     draw_line_graph(gx2, gy1, gw, gh, "Kal fitness (own scale)", [
         series_from_history(gen_hist, "kal_best_fitness", "Best", kc, 3),
@@ -1290,11 +1352,11 @@ def handle_action(action):
     kind, value = action
     if kind == "view":
         S.view = value
-    elif kind == "brain":
-        S.brain = value
-        S.view = "neat"
     elif kind == "source":
-        S.brain_source = "champion" if S.brain_source == "replay" else "replay"
+        if value is None:
+            S.brain_source = "champion" if S.brain_source == "replay" else "replay"
+        else:
+            S.brain_source = value
 
 
 def handle_key(key):
@@ -1302,9 +1364,6 @@ def handle_key(key):
         S.paused = not S.paused
     elif key == pygame.K_TAB:
         S.view = "neat" if S.view == "training" else "training"
-    elif key in (pygame.K_1, pygame.K_2, pygame.K_3, pygame.K_4):
-        S.brain = BRAIN_ORDER[key - pygame.K_1]
-        S.view = "neat"
     elif key == pygame.K_b:
         handle_action(("source", None))
         S.view = "neat"
